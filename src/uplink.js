@@ -1,0 +1,276 @@
+'use strict';
+const net = require('net');
+const fs = require('fs');
+const crypto = require('crypto');
+const { EventEmitter } = require('events');
+const { SCHEMA, ndjson, sleep, median, pushCapped } = require('./protocol');
+
+function tryDirect(port, timeoutMs) {
+  return new Promise((resolve) => {
+    const s = net.connect({ port, host: '127.0.0.1' });
+    const timer = setTimeout(() => { s.destroy(); resolve(null); }, timeoutMs);
+    s.once('connect', () => { clearTimeout(timer); resolve(s); });
+    s.once('error', () => { clearTimeout(timer); resolve(null); });
+  });
+}
+
+function withTimeout(promise, ms, what) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      promise.then((r) => { try { if (r && r.dispose) r.dispose(); } catch { /* ignore */ } }, () => {});
+      reject(new Error(`${what} timed out after ${Math.round(ms / 1000)} s`));
+    }, ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** This machine's connection to the hub: direct when the hub runs on this machine, otherwise through the dev tunnel. */
+class HubLink extends EventEmitter {
+  constructor(o) {
+    super();
+    this.log = o.log; this.identity = o.identity; this.getWindows = o.getWindows; this.port = o.port;
+    this.useTunnel = o.useTunnel !== false; this.tokenSource = o.tokenSource; this.tunnelLabel = o.tunnelLabel;
+    this.heartbeatMs = o.heartbeatMs || 15000; this.version = o.version; this.connectTimeoutMs = o.connectTimeoutMs || 45000;
+    this.state = 'idle'; this.via = null; this.lastError = null; this.connectedAt = null;
+    this.write = null; this.stream = null; this.stopped = false; this.offsets = []; this.rtts = []; this.directBlockedUntil = 0;
+  }
+  status() { return { state: this.state, via: this.via, lastError: this.lastError, rttMs: median(this.rtts), connectedAt: this.connectedAt }; }
+  setState(s, err) { this.state = s; if (err !== undefined) this.lastError = err; this.emit('status'); }
+  start() { this.loop().catch((e) => this.log.error(`hub link stopped unexpectedly: ${(e && e.stack) || e}`)); }
+  stop() { this.stopped = true; if (this.stream) this.stream.destroy(); this.setState('stopped'); }
+
+  async loop() {
+    let backoff = 1000;
+    while (!this.stopped) {
+      let conn = null;
+      try {
+        this.setState('connecting');
+        conn = await this.connect();
+        if (this.stopped) break;
+        backoff = 1000;
+        await this.session(conn);
+      } catch (e) {
+        if (this.stopped) break;
+        this.setState('waiting', e.message);
+        this.log.info(`hub connection: ${e.message}; retrying in ${Math.round(backoff / 1000)} s`);
+      } finally {
+        if (conn) conn.dispose();
+        this.write = null; this.stream = null;
+      }
+      if (this.stopped) break;
+      await sleep(backoff + Math.floor(Math.random() * 500));
+      backoff = Math.min(backoff * 2, /not found/.test(this.lastError || '') ? 60000 : 30000);
+    }
+  }
+
+  async connect() {
+    if (Date.now() >= this.directBlockedUntil) {
+      const s = await tryDirect(this.port, 1500);
+      if (s) return { stream: s, via: 'direct', dispose: () => s.destroy() };
+    }
+    if (!this.useTunnel) throw new Error('no hub on this machine (tunnel disabled)');
+    const tunnel = require('./tunnel');
+    return withTimeout(tunnel.connectClient({ tokenSource: this.tokenSource, label: this.tunnelLabel, port: this.port, version: this.version }), this.connectTimeoutMs, 'tunnel connection');
+  }
+
+  session({ stream, via }) {
+    return new Promise((resolve, reject) => {
+      this.stream = stream;
+      let done = false; let welcomed = false; let lastPong = Date.now();
+      let welcomeTimer = null; let pingTimer = null;
+      const pending = new Map();
+      const finish = (err) => {
+        if (done) return;
+        done = true;
+        clearTimeout(welcomeTimer); clearInterval(pingTimer);
+        this.write = null;
+        if (welcomed) this.log.info(`hub connection closed (${err ? err.message : 'closed by the hub'})`);
+        if (err) reject(err); else resolve();
+      };
+      stream.on('close', () => finish(null));
+      stream.on('error', (e) => finish(e));
+      const write = ndjson(stream, (m) => {
+        if (m.type === 'welcome' && !welcomed) {
+          welcomed = true; clearTimeout(welcomeTimer); lastPong = Date.now();
+          this.via = via; this.connectedAt = Date.now(); this.write = write;
+          this.setState('connected', null);
+          this.log.info(`connected to the hub ${via === 'direct' ? 'on this machine' : 'through the dev tunnel'}`);
+          write({ type: 'machineSync', windows: this.getWindows(), clockOffsetMs: median(this.offsets) });
+        } else if (m.type === 'pong') {
+          lastPong = Date.now();
+          const t0 = pending.get(m.id);
+          if (t0) {
+            pending.delete(m.id);
+            const rtt = Date.now() - t0;
+            pushCapped(this.rtts, rtt, 50);
+            if (typeof m.hubTime === 'number') pushCapped(this.offsets, m.hubTime - (t0 + rtt / 2), 20);
+          }
+        }
+      }, (e) => this.log.warn(`bad message from the hub: ${e.message}`));
+      write({ type: 'hello', role: 'uplink', schema: SCHEMA, machineId: this.identity.machineId, machineLabel: this.identity.machineLabel, host: this.identity.host, beaconVersion: this.version });
+      welcomeTimer = setTimeout(() => {
+        if (via === 'direct') this.directBlockedUntil = Date.now() + 5 * 60000; // something else owns the port
+        stream.destroy();
+        finish(new Error(`no answer from the hub via ${via}`));
+      }, 10000);
+      pingTimer = setInterval(() => {
+        if (!welcomed) return;
+        const silent = Date.now() - lastPong;
+        if (silent > 3 * this.heartbeatMs) { stream.destroy(); finish(new Error(`no heartbeat reply for ${Math.round(silent / 1000)} s`)); return; }
+        const id = crypto.randomBytes(6).toString('hex');
+        pending.set(id, Date.now());
+        if (pending.size > 20) pending.delete(pending.keys().next().value);
+        write({ type: 'ping', id });
+      }, this.heartbeatMs);
+    });
+  }
+
+  sendWindow(w) { if (this.write) this.write({ ...w, type: 'window', clockOffsetMs: median(this.offsets) }); }
+  sendGone(windowId) { if (this.write) this.write({ type: 'windowGone', windowId }); }
+}
+
+/**
+ * One uplink per machine. The first VS Code window that can listen on the per-user local pipe becomes the uplink
+ * and holds the only hub connection; other windows connect to that pipe and send their tasks through it.
+ * If the uplink window closes, the pipe disappears and another window takes over.
+ */
+class MachineLink extends EventEmitter {
+  constructor(o) {
+    super();
+    this.log = o.log; this.pipe = o.pipe; this.identity = o.identity; this.getOwnWindow = o.getOwnWindow; this.hubOptions = o.hubOptions;
+    this.role = 'starting'; this.stopped = false; this.server = null; this.memberSock = null; this.memberWrite = null;
+    this.windows = new Map(); this.hub = null; this.retryTimer = null; this.members = new Set(); this.warmTimer = null;
+    this.diskDir = o.diskDir || null; this.disk = null; this.diskJson = new Map(); this.diskTimer = null;
+  }
+  status() { return { role: this.role, windows: this.role === 'uplink' ? this.windows.size : null, hub: this.hub ? this.hub.status() : null }; }
+  start() { this.stopped = false; this.tryLead(); }
+  later(fn, ms) { clearTimeout(this.retryTimer); this.retryTimer = setTimeout(fn, ms); }
+
+  tryLead() {
+    if (this.stopped) return;
+    const server = net.createServer((sock) => this.onMember(sock));
+    server.once('error', (e) => {
+      if (this.stopped) return;
+      if (e.code === 'EADDRINUSE') { this.joinAsMember(true); return; }
+      this.log.warn(`machine uplink: cannot open ${this.pipe} (${e.code || e.message}); retrying in 5 s`);
+      this.later(() => this.tryLead(), 5000);
+    });
+    server.listen(this.pipe, () => this.becomeLeader(server));
+  }
+
+  joinAsMember(maybeStale) {
+    if (this.stopped) return;
+    const sock = net.connect(this.pipe);
+    let joined = false;
+    sock.on('error', (e) => {
+      // A unix socket file left by a crashed process (not an issue with Windows named pipes).
+      if (!joined && maybeStale && e.code === 'ECONNREFUSED' && process.platform !== 'win32') { try { fs.unlinkSync(this.pipe); } catch { /* ignore */ } }
+    });
+    sock.once('connect', () => {
+      joined = true; this.role = 'member'; this.memberSock = sock;
+      this.memberWrite = ndjson(sock, () => {});
+      this.log.info('machine uplink: another VS Code window carries this machine\'s connection; sending tasks through it');
+      this.warmToken();
+      this.publishOwn();
+      this.emit('status');
+    });
+    sock.on('close', () => {
+      if (this.memberSock === sock) { this.memberSock = null; this.memberWrite = null; }
+      if (this.stopped) return;
+      this.role = 'starting'; this.emit('status');
+      this.later(() => this.tryLead(), joined ? 200 + Math.floor(Math.random() * 1500) : 1000 + Math.floor(Math.random() * 2000));
+    });
+  }
+
+  /** Keep a sign-in token ready so this window can take over quickly if the uplink window closes. */
+  warmToken() {
+    const ts = this.hubOptions && this.hubOptions.useTunnel !== false && this.hubOptions.tokenSource;
+    if (!ts || this.warmTimer) return;
+    const warm = () => { ts.getHeader().catch(() => {}); };
+    warm();
+    this.warmTimer = setInterval(() => { if (this.role === 'member') warm(); }, 45 * 60000);
+  }
+
+  becomeLeader(server) {
+    if (this.stopped) { server.close(); return; }
+    this.server = server; this.role = 'uplink'; this.windows = new Map();
+    const own = this.getOwnWindow();
+    if (own) this.windows.set(own.windowId, own);
+    this.log.info('machine uplink: this window carries this machine\'s connection to the hub');
+    this.hub = new HubLink({ ...this.hubOptions, log: this.log, identity: this.identity, getWindows: () => [...this.windows.values()] });
+    this.hub.on('status', () => this.emit('status'));
+    this.hub.start();
+    if (this.diskDir) this.startDisk();
+    this.emit('status');
+  }
+
+  startDisk() {
+    const { DiskTasks } = require('./disk');
+    this.disk = new DiskTasks({ dir: this.diskDir, log: this.log, ...(this.diskOptions || {}) });
+    this.disk.on('changed', () => this.refreshDisk());
+    this.disk.start().catch((e) => this.log.warn(`reading Roo task files failed: ${e.message}`));
+  }
+
+  scheduleDisk() {
+    if (!this.disk || this.diskTimer) return;
+    this.diskTimer = setTimeout(() => { this.diskTimer = null; this.refreshDisk(); }, 1000);
+  }
+
+  /** Publish tasks found only in Roo's saved files (not reported live by any window on this machine). */
+  refreshDisk() {
+    if (!this.disk || this.role !== 'uplink') return;
+    const known = new Set();
+    for (const w of this.windows.values()) if (w.source !== 'disk') for (const t of w.tasks || []) known.add(t.taskId);
+    const wins = this.disk.windows((id) => known.has(id));
+    const ids = new Set(wins.map((w) => w.windowId));
+    for (const w of wins) {
+      const json = JSON.stringify(w);
+      if (this.diskJson.get(w.windowId) === json) continue;
+      this.diskJson.set(w.windowId, json);
+      this.windows.set(w.windowId, w);
+      if (this.hub) this.hub.sendWindow(w);
+    }
+    for (const id of [...this.diskJson.keys()]) {
+      if (ids.has(id)) continue;
+      this.diskJson.delete(id); this.windows.delete(id);
+      if (this.hub) this.hub.sendGone(id);
+    }
+  }
+
+  onMember(sock) {
+    let wid = null;
+    this.members.add(sock);
+    sock.on('error', () => {});
+    ndjson(sock, (m) => {
+      if (m.type === 'window' && typeof m.windowId === 'string') {
+        const { type, clockOffsetMs, ...w } = m; // eslint-disable-line no-unused-vars
+        wid = w.windowId; this.windows.set(wid, w);
+        if (this.hub) this.hub.sendWindow(w);
+        this.scheduleDisk();
+      }
+    });
+    sock.on('close', () => { this.members.delete(sock); if (wid && this.windows.delete(wid) && this.hub) this.hub.sendGone(wid); this.scheduleDisk(); });
+  }
+
+  publishOwn() {
+    const own = this.getOwnWindow();
+    if (!own) return;
+    if (this.role === 'uplink') { this.windows.set(own.windowId, own); if (this.hub) this.hub.sendWindow(own); this.scheduleDisk(); }
+    else if (this.role === 'member' && this.memberWrite) this.memberWrite({ type: 'window', ...own });
+  }
+
+  stop() {
+    this.stopped = true;
+    clearTimeout(this.retryTimer); clearInterval(this.warmTimer); clearTimeout(this.diskTimer);
+    if (this.disk) this.disk.stop();
+    if (this.hub) this.hub.stop();
+    for (const s of this.members) s.destroy();
+    this.members.clear();
+    if (this.server) { try { this.server.close(); } catch { /* ignore */ } }
+    if (this.memberSock) this.memberSock.destroy();
+    this.role = 'stopped';
+  }
+}
+
+module.exports = { MachineLink, HubLink, tryDirect, withTimeout };

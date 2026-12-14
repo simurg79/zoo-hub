@@ -1,0 +1,173 @@
+{
+  "name": "zoo-hub",
+  "displayName": "Zoo Hub",
+  "description": "One view of Roo Code tasks across all your machines: Dev Boxes, workstations and your laptop.",
+  "version": "0.1.0",
+  "publisher": "simurg79",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/simurg79/zoo-hub.git"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./src/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "zooHub",
+          "title": "Zoo Hub",
+          "icon": "media/hub.svg"
+        }
+      ]
+    },
+    "views": {
+      "zooHub": [
+        {
+          "id": "zooHub.tasks",
+          "name": "Tasks",
+          "when": "zooHub.hubEnabled"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "zooHub.enableHub",
+        "title": "Zoo Hub: Show all machines on this computer (enable hub)"
+      },
+      {
+        "command": "zooHub.disableHub",
+        "title": "Zoo Hub: Stop showing all machines on this computer (disable hub)"
+      },
+      {
+        "command": "zooHub.refresh",
+        "title": "Zoo Hub: Refresh",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "zooHub.renameMachine",
+        "title": "Rename machine",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "zooHub.forgetMachine",
+        "title": "Remove machine from list",
+        "icon": "$(close)"
+      },
+      {
+        "command": "zooHub.showLog",
+        "title": "Zoo Hub: Show log"
+      },
+      {
+        "command": "zooHub.status",
+        "title": "Zoo Hub: Show connection status"
+      },
+      {
+        "command": "zooHub.signIn",
+        "title": "Zoo Hub: Sign in with your Microsoft account"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "zooHub.refresh",
+          "when": "view == zooHub.tasks",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "zooHub.renameMachine",
+          "when": "view == zooHub.tasks && viewItem =~ /^machine/",
+          "group": "inline"
+        },
+        {
+          "command": "zooHub.forgetMachine",
+          "when": "view == zooHub.tasks && viewItem == machine-offline"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "zooHub.renameMachine",
+          "when": "false"
+        },
+        {
+          "command": "zooHub.forgetMachine",
+          "when": "false"
+        },
+        {
+          "command": "zooHub.refresh",
+          "when": "zooHub.hubEnabled"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Zoo Hub",
+      "properties": {
+        "zooHub.machineLabel": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Name shown for this machine in the hub. Empty = computer name."
+        },
+        "zooHub.heartbeatSeconds": {
+          "type": "number",
+          "default": 15,
+          "minimum": 5,
+          "scope": "machine",
+          "description": "How often this machine tells the hub it is alive."
+        },
+        "zooHub.offlineAfterSeconds": {
+          "type": "number",
+          "default": 45,
+          "minimum": 15,
+          "scope": "machine",
+          "description": "Hub only: mark a machine offline after this many seconds without a heartbeat."
+        },
+        "zooHub.notify.attention": {
+          "type": "boolean",
+          "default": true,
+          "description": "Hub only: notify when a task asks a question, needs approval or is stuck."
+        },
+        "zooHub.notify.done": {
+          "type": "boolean",
+          "default": true,
+          "description": "Hub only: notify when a task finishes."
+        },
+        "zooHub.notify.offline": {
+          "type": "boolean",
+          "default": true,
+          "description": "Hub only: notify when a machine goes offline."
+        },
+        "zooHub.tunnelLabel": {
+          "type": "string",
+          "default": "zoohub-ext",
+          "scope": "machine",
+          "description": "Advanced: label of the private dev tunnel the hub hosts. Must match on all machines."
+        },
+        "zooHub.hubPort": {
+          "type": "number",
+          "default": 47116,
+          "scope": "machine",
+          "description": "Advanced: local port the hub listens on (127.0.0.1 only). Must match on all machines."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/unit.test.js test/e2e.test.js test/activate.test.js"
+  },
+  "dependencies": {
+    "@microsoft/dev-tunnels-connections": "1.3.82",
+    "@microsoft/dev-tunnels-contracts": "1.3.82",
+    "@microsoft/dev-tunnels-management": "1.3.82"
+  }
+}

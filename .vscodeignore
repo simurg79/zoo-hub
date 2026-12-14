@@ -1,0 +1,12 @@
+test/**
+testlib/**
+**/*.vsix
+**/*.log
+.vscode/**
+scripts/**
+MANIFEST.txt
+.github/**
+docs/**
+prototype/**
+.gitattributes
+.gitignore

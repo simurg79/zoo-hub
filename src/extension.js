@@ -1,0 +1,218 @@
+'use strict';
+const vscode = require('vscode');
+const os = require('os');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { Logger, dataDir } = require('./log');
+const { RooWatcher, rooTasksDir } = require('./roo');
+const { MachineLink } = require('./uplink');
+const { HubRole } = require('./hub');
+const { TokenSource } = require('./tunnel');
+const { HubTree, statusText } = require('./tree');
+const { planNotifications } = require('./notify');
+const { DEFAULT_HUB_PORT, DEFAULT_TUNNEL_LABEL, localEndpoint } = require('./protocol');
+
+let running = null;
+
+/** The VS Code tunnel name of this machine, if it runs one (the names you already use for your machines). */
+function tunnelName() {
+  for (const dir of ['.vscode', '.vscode-insiders']) {
+    try {
+      const j = JSON.parse(fs.readFileSync(path.join(os.homedir(), dir, 'cli', 'code_tunnel.json'), 'utf8'));
+      if (j && typeof j.name === 'string' && j.name.trim()) return j.name.trim().slice(0, 40);
+    } catch { /* no tunnel on this machine */ }
+  }
+  return null;
+}
+
+/** Random id created once per machine and user in %LOCALAPPDATA%\\ZooHub\\machine-id. */
+function machineKey(log) {
+  const file = path.join(dataDir(), 'machine-id');
+  const read = () => { try { const v = fs.readFileSync(file, 'utf8').trim(); return /^[0-9a-f]{32}$/.test(v) ? v : null; } catch { return null; } };
+  let v = read();
+  if (v) return v;
+  try {
+    fs.mkdirSync(dataDir(), { recursive: true });
+    v = crypto.randomBytes(16).toString('hex');
+    fs.writeFileSync(file, v, { flag: 'wx' });
+    return v;
+  } catch (e) {
+    for (let i = 0; i < 10; i++) { const w = read(); if (w) return w; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); }
+    log.warn(`machine id file unusable (${e.code || e.message}); using VS Code's machine id`);
+    return crypto.createHash('sha256').update(String(vscode.env.machineId)).digest('hex').slice(0, 32);
+  }
+}
+
+async function activate(context) {
+  const version = (context.extension && context.extension.packageJSON && context.extension.packageJSON.version) || '0.0.0';
+  const channel = vscode.window.createOutputChannel('Zoo Hub');
+  const log = new Logger(channel, 'zoohub');
+  const cfg = () => vscode.workspace.getConfiguration('zooHub');
+  const hostName = os.hostname();
+  const identity = {
+    // A random id stored once per machine and user (shared by every VS Code window on the machine), plus the host name.
+    machineId: crypto.createHash('sha256').update(`${machineKey(log)}|${hostName}`).digest('hex').slice(0, 32),
+    machineLabel: String(cfg().get('machineLabel') || '').trim() || tunnelName() || hostName,
+    host: hostName,
+  };
+  const windowId = crypto.randomUUID();
+  const port = Number(cfg().get('hubPort', DEFAULT_HUB_PORT)) || DEFAULT_HUB_PORT;
+  const tunnelLabel = String(cfg().get('tunnelLabel') || '').trim() || DEFAULT_TUNNEL_LABEL;
+  const heartbeatMs = Math.max(5, Number(cfg().get('heartbeatSeconds', 15)) || 15) * 1000;
+  const offlineAfterMs = Math.max(15, Number(cfg().get('offlineAfterSeconds', 45)) || 45) * 1000;
+  const tokenSource = new TokenSource(log, vscode);
+  const useTunnel = process.env.ZOOHUB_NO_TUNNEL !== '1'; // tests only
+  const remote = vscode.env.remoteName || null;
+  log.info(`Zoo Hub ${version} starting (pid ${process.pid}, ${remote ? `remote "${remote}"` : 'local'} extension host, Node ${process.versions.node}, machine "${identity.machineLabel}")`);
+
+  const r = { log, roo: null, link: null, hub: null, timers: [], disposables: [], stopped: false, statusFile: null };
+  running = r;
+
+  // ---------- hub role: only on the computer where the hub is enabled ----------
+  const flagFile = path.join(dataDir(), 'hub.enabled');
+  const hubEnabled = () => { try { return fs.existsSync(flagFile); } catch { return false; } };
+  const tree = new HubTree();
+  const view = vscode.window.createTreeView('zooHub.tasks', { treeDataProvider: tree, showCollapseAll: true });
+  const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  status.command = 'zooHub.tasks.focus';
+  const seen = new Set();
+  const aliases = () => context.globalState.get('zooHub.aliases', {});
+  const render = () => {
+    const st = r.hub ? r.hub.snapshot() : null;
+    tree.update(st, aliases());
+    if (!r.hub) { status.hide(); try { view.badge = undefined; } catch { /* older VS Code */ } return; }
+    const s = statusText(st);
+    status.text = s.text; status.tooltip = s.tooltip; status.show();
+    try { view.badge = s.attn ? { value: s.attn, tooltip: `${s.attn} Roo task(s) need you` } : undefined; } catch { /* older VS Code */ }
+  };
+  const notify = (transitions) => {
+    if (!r.hub || r.hub.role !== 'host') return; // only the hosting window shows toasts
+    const plan = planNotifications(transitions, { attention: cfg().get('notify.attention', true), done: cfg().get('notify.done', true), offline: cfg().get('notify.offline', true) });
+    for (const n of plan) {
+      if (seen.has(n.key)) continue;
+      seen.add(n.key);
+      if (seen.size > 2000) seen.delete(seen.values().next().value);
+      const show = n.level === 'warn' ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
+      Promise.resolve(show(n.text, 'Show')).then((choice) => { if (choice === 'Show') vscode.commands.executeCommand('zooHub.tasks.focus'); }, () => {});
+    }
+  };
+  const startHub = () => {
+    if (r.hub || r.stopped) return;
+    r.hub = new HubRole({ log, port, useTunnel, tokenSource, tunnelLabel, version, offlineAfterMs });
+    r.hub.on('state', render);
+    r.hub.on('transitions', notify);
+    r.hub.start();
+    vscode.commands.executeCommand('setContext', 'zooHub.hubEnabled', true);
+    render();
+  };
+  const stopHub = () => {
+    if (!r.hub) return;
+    r.hub.stop(); r.hub = null;
+    vscode.commands.executeCommand('setContext', 'zooHub.hubEnabled', false);
+    render();
+  };
+  if (hubEnabled()) startHub(); else vscode.commands.executeCommand('setContext', 'zooHub.hubEnabled', false);
+  r.timers.push(setInterval(() => { const on = hubEnabled(); if (on && !r.hub) startHub(); else if (!on && r.hub) stopHub(); }, 10000));
+  r.timers.push(setInterval(() => { if (r.hub) render(); }, 30000));
+
+  // ---------- beacon role: every window where Roo Code runs ----------
+  const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
+  const workspace = (folder && folder.uri && folder.uri.fsPath) || vscode.workspace.name || null;
+  r.roo = new RooWatcher({ log, tasksDir: rooTasksDir(context) });
+  r.roo.start().then((ok) => {
+    if (!ok || r.stopped) return;
+    r.link = new MachineLink({
+      log, pipe: localEndpoint('uplink'), identity, diskDir: rooTasksDir(context),
+      getOwnWindow: () => ({ windowId, workspace, rooVersion: r.roo.rooVersion, tasks: r.roo.snapshot() }),
+      hubOptions: { port, useTunnel, tokenSource, tunnelLabel, heartbeatMs, version },
+    });
+    r.roo.on('changed', () => { if (r.link) r.link.publishOwn(); });
+    r.link.start();
+  }, (e) => log.error(`beacon failed to start: ${(e && e.stack) || e}`));
+
+  // ---------- commands ----------
+  const reg = (id, fn) => r.disposables.push(vscode.commands.registerCommand(id, fn));
+  reg('zooHub.enableHub', () => {
+    fs.mkdirSync(dataDir(), { recursive: true });
+    fs.writeFileSync(flagFile, `enabled ${new Date().toISOString()} on ${hostName}\n`);
+    startHub();
+    vscode.window.showInformationMessage('Zoo Hub: this computer now shows Roo tasks from all your machines (Zoo Hub icon in the activity bar). Enable it on one computer only.');
+  });
+  reg('zooHub.disableHub', () => {
+    try { fs.unlinkSync(flagFile); } catch { /* not enabled */ }
+    stopHub();
+    vscode.window.showInformationMessage('Zoo Hub: this computer no longer shows all machines.');
+  });
+  reg('zooHub.refresh', () => render());
+  reg('zooHub.renameMachine', async (node) => {
+    if (!node || !node.machineId) return;
+    const current = aliases()[node.machineId] || (node.item && node.item.label) || '';
+    const name = await vscode.window.showInputBox({ prompt: 'Name for this machine in Zoo Hub (leave empty to use the computer name)', value: String(current) });
+    if (name === undefined) return;
+    const a = { ...aliases() };
+    if (name.trim()) a[node.machineId] = name.trim(); else delete a[node.machineId];
+    await context.globalState.update('zooHub.aliases', a);
+    render();
+  });
+  reg('zooHub.forgetMachine', (node) => { if (node && node.machineId && r.hub) r.hub.forget(node.machineId); });
+  reg('zooHub.showLog', () => channel.show());
+  reg('zooHub.status', () => {
+    const lines = [];
+    lines.push(`Roo Code here: ${r.roo && r.roo.api ? `${r.roo.rooVersion || '?'}, ${r.roo.tasks.size} task(s)` : 'not found'}`);
+    if (r.link) {
+      const s = r.link.status();
+      lines.push(`This machine: ${s.role}${s.hub ? `, hub connection ${s.hub.state}${s.hub.via ? ` via ${s.hub.via}` : ''}${s.hub.lastError ? ` (${s.hub.lastError})` : ''}` : ''}`);
+    }
+    if (r.hub) { const s = r.hub.status(); lines.push(`Hub on this computer: ${s.role}, tunnel ${s.tunnel.state}${s.tunnel.error ? ` (${s.tunnel.error})` : ''}`); }
+    lines.push(`Sign-in: ${tokenSource.lastSource || 'not needed yet'}${tokenSource.lastError ? ` (${tokenSource.lastError})` : ''}`);
+    Promise.resolve(vscode.window.showInformationMessage(lines.join(' · '), 'Show log')).then((c) => { if (c === 'Show log') channel.show(); }, () => {});
+  });
+  reg('zooHub.signIn', async () => {
+    try {
+      const ok = await tokenSource.interactiveSignIn();
+      vscode.window.showInformationMessage(ok ? 'Zoo Hub: signed in.' : 'Zoo Hub: sign-in was cancelled.');
+    } catch (e) { vscode.window.showErrorMessage(`Zoo Hub: sign-in failed: ${e.message}`); }
+  });
+
+  // ---------- diagnostics file (%LOCALAPPDATA%\ZooHub\status\window-<pid>.json) ----------
+  const statusDir = path.join(dataDir(), 'status');
+  r.statusFile = path.join(statusDir, `window-${process.pid}.json`);
+  try {
+    fs.mkdirSync(statusDir, { recursive: true });
+    for (const f of fs.readdirSync(statusDir)) { const p = path.join(statusDir, f); try { if (Date.now() - fs.statSync(p).mtimeMs > 3600000) fs.unlinkSync(p); } catch { /* ignore */ } }
+  } catch { /* ignore */ }
+  const writeStatus = () => {
+    if (r.stopped) return;
+    try {
+      fs.writeFileSync(r.statusFile, JSON.stringify({
+        pid: process.pid, version, remote, workspace, machine: identity.machineLabel,
+        roo: r.roo && r.roo.api ? { version: r.roo.rooVersion, tasks: r.roo.snapshot().map((t) => ({ id: t.taskId.slice(0, 8), state: t.state, title: t.title ? t.title.slice(0, 60) : null, source: t.source })) } : null,
+        link: r.link ? r.link.status() : null,
+        hub: r.hub ? r.hub.status() : null,
+        signIn: { source: tokenSource.lastSource, error: tokenSource.lastError },
+        updatedAt: new Date().toISOString(),
+      }, null, 1));
+    } catch { /* diagnostics only */ }
+  };
+  r.timers.push(setInterval(writeStatus, 15000));
+  r.timers.push(setTimeout(writeStatus, 3000));
+  context.subscriptions.push({ dispose: stopAll }, view, status, channel, tree);
+}
+
+function stopAll() {
+  const r = running;
+  if (!r || r.stopped) return;
+  r.stopped = true;
+  for (const t of r.timers) { clearInterval(t); clearTimeout(t); }
+  try { if (r.link) r.link.stop(); } catch { /* ignore */ }
+  try { if (r.hub) r.hub.stop(); } catch { /* ignore */ }
+  try { if (r.roo) r.roo.dispose(); } catch { /* ignore */ }
+  for (const d of r.disposables) { try { d.dispose(); } catch { /* ignore */ } }
+  try { if (r.statusFile) fs.unlinkSync(r.statusFile); } catch { /* ignore */ }
+  try { r.log.info('Zoo Hub stopped'); r.log.dispose(); } catch { /* ignore */ }
+}
+
+function deactivate() { stopAll(); }
+
+module.exports = { activate, deactivate };

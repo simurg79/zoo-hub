@@ -1,0 +1,33 @@
+'use strict';
+// Minimal stand-in for the VS Code API, enough to load and exercise Zoo Hub outside VS Code.
+class EventEmitter { constructor() { this.l = []; this.event = (f) => { this.l.push(f); return { dispose() {} }; }; } fire(v) { for (const f of this.l) f(v); } dispose() { this.l = []; } }
+class TreeItem { constructor(label, state) { this.label = label; this.collapsibleState = state; } }
+class ThemeIcon { constructor(id, color) { this.id = id; this.color = color; } }
+class ThemeColor { constructor(id) { this.id = id; } }
+class MarkdownString { constructor() { this.value = ''; } appendMarkdown(s) { this.value += s; return this; } appendCodeblock(s) { this.value += `\n\`\`\`\n${s}\n\`\`\`\n`; return this; } }
+const state = { commands: new Map(), contexts: {}, messages: [], config: {}, extensions: {}, treeProviders: {}, statusItems: [], views: {} };
+module.exports = {
+  __state: state, EventEmitter, TreeItem, ThemeIcon, ThemeColor, MarkdownString,
+  TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+  StatusBarAlignment: { Left: 1, Right: 2 },
+  env: { machineId: 'stub-machine', remoteName: undefined },
+  window: {
+    createOutputChannel: () => ({ appendLine() {}, append() {}, show() {}, dispose() {} }),
+    createTreeView: (id, o) => { state.treeProviders[id] = o.treeDataProvider; const v = { badge: undefined, dispose() {} }; state.views[id] = v; return v; },
+    createStatusBarItem: () => { const it = { text: '', tooltip: '', visible: false, show() { it.visible = true; }, hide() { it.visible = false; }, dispose() {} }; state.statusItems.push(it); return it; },
+    showInformationMessage: (t) => { state.messages.push(['info', t]); return Promise.resolve(undefined); },
+    showWarningMessage: (t) => { state.messages.push(['warn', t]); return Promise.resolve(undefined); },
+    showErrorMessage: (t) => { state.messages.push(['error', t]); return Promise.resolve(undefined); },
+    showInputBox: () => Promise.resolve(undefined),
+  },
+  commands: {
+    registerCommand: (id, fn) => { state.commands.set(id, fn); return { dispose() { state.commands.delete(id); } }; },
+    executeCommand: (id, ...a) => { if (id === 'setContext') { state.contexts[a[0]] = a[1]; return Promise.resolve(); } const f = state.commands.get(id); return Promise.resolve(f ? f(...a) : undefined); },
+  },
+  workspace: {
+    workspaceFolders: [{ uri: { fsPath: '/work/proj-a' } }], name: 'proj-a',
+    getConfiguration: (section) => ({ get: (k, d) => { const v = state.config[`${section}.${k}`]; return v === undefined ? d : v; } }),
+  },
+  extensions: { getExtension: (id) => state.extensions[id] },
+  authentication: { getSession: () => Promise.resolve(undefined) },
+};

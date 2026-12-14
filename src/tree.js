@@ -1,0 +1,122 @@
+'use strict';
+const vscode = require('vscode');
+const { ATTENTION } = require('./state');
+const { STATE_TEXT, STATE_ICON, fmtAge, oneLine, baseName } = require('./ui');
+
+const STATE_ORDER = { needs_answer: 0, needs_approval: 0, stuck: 1, interrupted: 2, running: 3, waiting_subtask: 4, unknown: 5, done: 6, aborted: 7 };
+
+function icon(id, color) { return color ? new vscode.ThemeIcon(id, new vscode.ThemeColor(color)) : new vscode.ThemeIcon(id); }
+function infoNode(text, iconId, id) {
+  const item = new vscode.TreeItem(text, vscode.TreeItemCollapsibleState.None);
+  item.iconPath = icon(iconId || 'info');
+  if (id) item.id = id;
+  return { kind: 'info', item, children: [] };
+}
+function labelOf(m, aliases) { return (aliases && aliases[m.machineId]) || m.label || m.host || String(m.machineId).slice(0, 8); }
+function attentionOf(m) { let n = 0; for (const w of m.windows) n += w.tasks.filter((t) => ATTENTION.has(t.state)).length; return n; }
+const needs = (n) => `${n} need${n === 1 ? 's' : ''} you`;
+
+function buildTree(state, aliases, now = Date.now()) {
+  if (!state) return [infoNode('Starting the hub…', 'loading~spin', 'info:start')];
+  const out = [];
+  const t = state.tunnel || {};
+  if (t.state && t.state !== 'hosting' && t.state !== 'disabled') {
+    out.push(infoNode(`Hub tunnel: ${t.state}${t.error ? ` — ${oneLine(t.error, 140)}` : ''}`, t.state === 'error' ? 'warning' : 'loading~spin', 'info:tunnel'));
+  }
+  const machines = [...(state.machines || [])];
+  if (!machines.length) { out.push(infoNode('Waiting for machines to connect…', 'watch', 'info:wait')); return out; }
+  machines.sort((a, b) => (Number(b.online) - Number(a.online)) || (attentionOf(b) - attentionOf(a)) || labelOf(a, aliases).localeCompare(labelOf(b, aliases)));
+  for (const m of machines) out.push(machineNode(m, aliases, now));
+  return out;
+}
+
+function machineNode(m, aliases, now) {
+  const attn = m.online ? attentionOf(m) : 0;
+  const name = labelOf(m, aliases);
+  const item = new vscode.TreeItem(name, vscode.TreeItemCollapsibleState.Expanded);
+  const nWin = m.windows.length;
+  item.description = m.online
+    ? `${nWin} window${nWin === 1 ? '' : 's'}${attn ? ` · ${needs(attn)}` : ''}`
+    : `offline ${fmtAge(now - (m.offlineSince || m.lastSeen))}`;
+  item.iconPath = !m.online ? icon('debug-disconnect', 'disabledForeground') : attn ? icon('bell-dot', 'charts.yellow') : icon('vm-active', 'charts.green');
+  item.contextValue = m.online ? 'machine' : 'machine-offline';
+  item.id = `m:${m.machineId}`;
+  const tip = new vscode.MarkdownString();
+  tip.appendMarkdown(`**${name}**  \nComputer: \`${m.host || '?'}\`  \nZoo Hub ${m.beaconVersion || '?'}  \n${m.online ? 'Online' : 'Offline: tasks show their last known state'} · last heard ${fmtAge(now - m.lastSeen)}`);
+  item.tooltip = tip;
+  const windows = [...m.windows].sort((a, b) => baseName(a.workspace).localeCompare(baseName(b.workspace)));
+  const children = windows.map((w) => windowNode(m, w, now));
+  if (!children.length && m.online) children.push(infoNode('No Roo tasks open', 'circle-outline', `info:empty:${m.machineId}`));
+  return { kind: 'machine', machineId: m.machineId, item, children };
+}
+
+function windowNode(m, w, now) {
+  const item = new vscode.TreeItem(baseName(w.workspace) || '(no folder)', vscode.TreeItemCollapsibleState.Expanded);
+  const attn = w.tasks.filter((t) => ATTENTION.has(t.state)).length;
+  const fromDisk = w.source === 'disk';
+  item.description = `${w.tasks.length} task${w.tasks.length === 1 ? '' : 's'}${attn ? ` · ${needs(attn)}` : ''}${fromDisk ? ' · from saved task files' : ''}`;
+  item.iconPath = icon(fromDisk ? 'history' : 'window');
+  item.id = `w:${m.machineId}:${w.windowId}`;
+  item.tooltip = `${w.workspace || 'No folder'}${fromDisk ? '\n\nRead from Roo\'s saved task files: Roo editor tabs, or windows where Zoo Hub is not running yet. The state is inferred from the last saved message.' : ''}`;
+  const ids = new Set(w.tasks.map((t) => t.taskId));
+  const kids = new Map();
+  const roots = [];
+  for (const t of w.tasks) {
+    if (t.parentTaskId && t.parentTaskId !== t.taskId && ids.has(t.parentTaskId)) {
+      if (!kids.has(t.parentTaskId)) kids.set(t.parentTaskId, []);
+      kids.get(t.parentTaskId).push(t);
+    } else roots.push(t);
+  }
+  const order = (a, b) => ((STATE_ORDER[a.state] ?? 5) - (STATE_ORDER[b.state] ?? 5)) || (b.stateSince - a.stateSince);
+  roots.sort(order);
+  const seen = new Set();
+  const children = roots.map((t) => taskNode(m, w, t, kids, order, seen, now));
+  if (!children.length) children.push(infoNode('No Roo tasks open', 'circle-outline', `info:empty:${m.machineId}:${w.windowId}`));
+  return { kind: 'window', item, children };
+}
+
+function taskNode(m, w, t, kids, order, seen, now) {
+  seen.add(t.taskId);
+  const sub = (kids.get(t.taskId) || []).filter((c) => !seen.has(c.taskId)).sort(order);
+  const childNodes = sub.map((c) => taskNode(m, w, c, kids, order, seen, now));
+  const item = new vscode.TreeItem(t.title || `Task ${t.taskId.slice(0, 8)}`, childNodes.length ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
+  item.description = `${STATE_TEXT[t.state] || t.state} · ${fmtAge(now - t.stateSince)}`;
+  const ic = STATE_ICON[t.state] || STATE_ICON.unknown;
+  item.iconPath = icon(ic.id, m.online ? ic.color : 'disabledForeground');
+  item.id = `t:${m.machineId}:${w.windowId}:${t.taskId}`;
+  const tip = new vscode.MarkdownString();
+  tip.appendMarkdown(`**${STATE_TEXT[t.state] || t.state}** for ${fmtAge(now - t.stateSince)}${m.online ? '' : ' (machine offline: last known state)'}\n\n`);
+  if (t.detail) tip.appendCodeblock(t.detail, 'text');
+  tip.appendMarkdown(`\n${t.title ? `Task: ${t.title}  \n` : ''}Machine: ${m.label || m.host || '?'}  \nFolder: ${w.workspace || '—'}${t.mode ? `  \nMode: ${t.mode}` : ''}${typeof t.costUsd === 'number' ? `  \nCost so far: $${t.costUsd.toFixed(2)}` : ''}  \nTask id: \`${t.taskId}\``);
+  item.tooltip = tip;
+  return { kind: 'task', item, children: childNodes };
+}
+
+function statusText(state) {
+  if (!state) return { text: '$(loading~spin) Zoo Hub', tooltip: 'Zoo Hub is starting', attn: 0 };
+  let attn = 0; let offline = 0;
+  const machines = state.machines || [];
+  for (const m of machines) { if (!m.online) { offline++; continue; } attn += attentionOf(m); }
+  const t = state.tunnel || {};
+  const tunnelBad = t.state === 'error';
+  let text = attn ? `$(bell-dot) ${attn}` : '$(check) Roo';
+  if (offline) text += ` $(debug-disconnect) ${offline}`;
+  if (tunnelBad) text = `$(warning) ${text}`;
+  const online = machines.length - offline;
+  const tooltip = `Zoo Hub: ${attn} task${attn === 1 ? '' : 's'} ${attn === 1 ? 'needs' : 'need'} you · ${online} of ${machines.length} machine${machines.length === 1 ? '' : 's'} online${tunnelBad ? ` · tunnel problem: ${oneLine(t.error, 120)}` : ''}`;
+  return { text, tooltip, attn };
+}
+
+class HubTree {
+  constructor() {
+    this.emitter = new vscode.EventEmitter();
+    this.onDidChangeTreeData = this.emitter.event;
+    this.roots = [infoNode('Starting the hub…', 'loading~spin', 'info:start')];
+  }
+  update(state, aliases) { this.roots = buildTree(state, aliases || {}); this.emitter.fire(undefined); }
+  getTreeItem(el) { return el.item; }
+  getChildren(el) { return el ? el.children : this.roots; }
+  dispose() { this.emitter.dispose(); }
+}
+
+module.exports = { HubTree, buildTree, statusText, labelOf };

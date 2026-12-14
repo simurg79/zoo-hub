@@ -1,0 +1,18 @@
+{
+  "name": "zoohub-proto",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zoo Hub transport + state prototype (Dev Tunnels)",
+  "scripts": {
+    "test": "node --test",
+    "hub": "node src/hub.js",
+    "beacon": "node src/beacon.js",
+    "limits": "node src/limits.js"
+  },
+  "dependencies": {
+    "@microsoft/dev-tunnels-connections": "^1.3.82",
+    "@microsoft/dev-tunnels-contracts": "^1.3.82",
+    "@microsoft/dev-tunnels-management": "^1.3.82"
+  }
+}
