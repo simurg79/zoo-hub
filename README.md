@@ -23,24 +23,41 @@ Details: [design](docs/design.md) · [design and implementation review](docs/rev
 
 ## Requirements
 
-- Windows, VS Code 1.90 or later, Roo Code 3.53.x
+To build:
+
+- Windows PowerShell 5.1, Node.js 22 or later and npm, with access to the npm registry.
+
+To run:
+
+- Windows, desktop VS Code 1.90 or later, Roo Code 3.53.x.
 - Azure CLI signed in (`az login`) with a Microsoft Entra account that can use Dev Tunnels. Alternatively, sign in
   with *Zoo Hub: Sign in with your Microsoft account*.
-- Node.js and npm (to build)
+
+## Build
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+```
+
+This first deletes existing `zoo-hub-*.vsix` files in the repo root, installs recorded dependencies (`npm ci`),
+then writes `zoo-hub-<version>.vsix` there without changing VS Code. Every CI run builds the same package
+(see the run's artifacts). Log: `%TEMP%\zoohub-build.log`.
 
 ## Install
 
-On every machine:
+Install on Windows, also when you use Roo Code in WSL windows; do not install Zoo Hub inside WSL.
 
 ```powershell
-git clone https://github.com/simurg79/zoo-hub.git
-cd zoo-hub
-powershell -ExecutionPolicy Bypass -File scripts\install.ps1         # add -Hub on the one computer that shows all machines
+# Install a package you built or downloaded (no build tools needed):
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Vsix zoo-hub-0.1.0.vsix
+# Or build from this checkout, then install:
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-Running VS Code windows load Zoo Hub on their next reload. If an older *Roo Hub* build is installed, the script
-removes it. Every CI run on `main` also builds a `.vsix` (see the run's artifacts) that you can install with
-`code --install-extension zoo-hub.vsix`.
+Add `-Hub` on the one computer that shows all machines, and `-NewWindow` to open one new, empty VS Code window.
+The script stops if desktop VS Code is missing or too old. Missing Roo Code or Azure CLI sign-in triggers a warning,
+not a stop. It does not remove an older *Roo Hub* build; uninstall that by hand.
+Running VS Code windows load Zoo Hub on their next reload. Log: `%TEMP%\zoohub-install.log`.
 
 ## Use
 
