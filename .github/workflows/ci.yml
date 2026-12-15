@@ -23,7 +23,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      - name: Extension tests (VS Code is stubbed; no install needed)
+      - name: Install pinned dependencies (Stage 3 tests use node_modules and vsce)
+        run: npm ci --no-audit --no-fund --loglevel=error
+      - name: Extension tests (VS Code is stubbed)
         run: npm test
       - name: Prototype state tests
         run: node --test prototype/test/state.test.js
@@ -47,15 +49,17 @@ jobs:
 
   package:
     name: package VSIX
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install --omit=dev --no-audit --no-fund
-      - run: npx --yes @vscode/vsce@3 package --out zoo-hub.vsix
+      - name: Build with scripts\build.ps1
+        shell: powershell
+        run: scripts\build.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: zoo-hub-vsix
-          path: zoo-hub.vsix
+          path: zoo-hub-*.vsix
+          if-no-files-found: error
