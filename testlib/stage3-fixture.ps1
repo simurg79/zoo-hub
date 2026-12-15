@@ -11,7 +11,6 @@ $env:STAGE3_CALLS = Join-Path $FixtureRoot 'calls.txt'
 $env:STAGE3_VERSION = $configuration.codeVersion
 $env:STAGE3_LIST_EXIT = [string]$configuration.listExit
 $env:STAGE3_INSTALL_EXIT = [string]$configuration.installExit
-$env:STAGE3_LEGACY = [string]$configuration.legacy
 $env:STAGE3_ROO = [string]$configuration.roo
 $env:STAGE3_VERSION_EXIT = [string]$configuration.versionExit
 Add-Type -AssemblyName System.IO.Compression.FileSystem

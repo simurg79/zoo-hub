@@ -44,7 +44,6 @@ function runFixture(configuration = {}, mode = 'supplied') {
       'exit /b 99',
       ':extensions',
       'if "%STAGE3_ROO%"=="True" echo rooveterinaryinc.roo-cline',
-      'if "%STAGE3_LEGACY%"=="True" echo example.roo-hub',
       'if not "%STAGE3_LIST_EXIT%"=="0" echo fixture extension-list diagnostic 1>&2',
       'exit /b %STAGE3_LIST_EXIT%',
     ].join('\r\n'));
@@ -84,9 +83,10 @@ for (const packageKind of ['missing', 'invalid', 'wrong-name', 'missing-manifest
 
 // Desktop code.cmd is selected by path only. Its --list-extensions output was unchanged with
 // VSCODE_IPC_HOOK_CLI set or cleared, so the variable stays.
-test('supplied relative package needs no npm, picks desktop code.cmd by path, and leaves options off', windowsOnly, () => {
+test('supplied relative package installs once with force, needs no npm, picks desktop code.cmd by path, and leaves options off', windowsOnly, () => {
   const result = runFixture({ npmMissing: true, azMissing: true });
   succeeded(result);
+  assert.equal((result.calls.match(/code --install-extension /g) || []).length, 1);
   assert.equal(result.flag, '');
   assert.doesNotMatch(result.calls, /window |--remote|wsl|--uninstall-extension/);
   assert.match(result.output, /Azure CLI not found.*az login.*Microsoft account/);
@@ -112,14 +112,16 @@ for (const [description, configuration, message] of [
   });
 }
 
-test('preflight rejects a valid VS Code version from a failed probe before build and mutation', windowsOnly, () => {
-  const result = runFixture({ codeVersion: '1.100.0', versionExit: 7 }, 'source');
-  assert.equal(result.status, 1, result.output);
-  assert.match(result.output, /^FAIL  could not read the VS Code version from .+code\.cmd\r?$/m);
-  assert.match(result.calls, /code --version/);
-  assert.doesNotMatch(result.calls, /node |npm |--install-extension|--uninstall-extension|window /);
-  assert.equal(result.built, false);
-});
+for (const mode of ['source', 'supplied']) {
+  test(`${mode} preflight rejects a valid VS Code version from a failed probe before build and mutation`, windowsOnly, () => {
+    const result = runFixture({ codeVersion: '1.100.0', versionExit: 7 }, mode);
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /^FAIL  could not read the VS Code version from .+code\.cmd\r?$/m);
+    assert.match(result.calls, /code --version/);
+    assert.doesNotMatch(result.calls, /node |npm |--install-extension|--uninstall-extension|window /);
+    assert.equal(result.built, false);
+  });
+}
 
 test('supplied package engine requirement overrides checkout requirement', windowsOnly, () => {
   const result = runFixture({ engines: '^1.110.0' });
@@ -146,8 +148,8 @@ test('failed extension listing warns that Roo Code was not checked', windowsOnly
   assert.match(result.output, /^warn  could not list VS Code extensions, so Roo Code was not checked\r?$/m);
 });
 
-test('listed Roo Hub is not uninstalled and requested hub and one window follow installation', windowsOnly, () => {
-  const result = runFixture({ legacy: true, hub: true, newWindow: true });
+test('requested hub and one window follow installation without uninstalling extensions', windowsOnly, () => {
+  const result = runFixture({ hub: true, newWindow: true });
   succeeded(result);
   assert.doesNotMatch(result.calls, /--uninstall-extension/);
   assert.match(result.calls, /--install-extension[\s\S]*window .* -n/);
@@ -155,18 +157,14 @@ test('listed Roo Hub is not uninstalled and requested hub and one window follow 
   assert.match(result.flag, /^enabled /);
 });
 
-for (const [description, configuration] of [
-  ['installation', { installExit: 7 }],
-]) {
-  test(`failed ${description} prevents success and optional actions`, windowsOnly, () => {
-    const result = runFixture({ ...configuration, hub: true, newWindow: true });
-    assert.equal(result.status, 1, result.output);
-    assert.match(result.output, /FAIL/);
-    assert.doesNotMatch(result.output, /done  installed/);
-    assert.equal(result.flag, '');
-    assert.doesNotMatch(result.calls, /window /);
-  });
-}
+test('failed installation prevents success and optional actions', windowsOnly, () => {
+  const result = runFixture({ installExit: 7, hub: true, newWindow: true });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /FAIL/);
+  assert.doesNotMatch(result.output, /done  installed/);
+  assert.equal(result.flag, '');
+  assert.doesNotMatch(result.calls, /window /);
+});
 
 test('build uses locked install then local packaging, removes stale output, and restores location', windowsOnly, () => {
   const result = runFixture({ stale: true }, 'build');
