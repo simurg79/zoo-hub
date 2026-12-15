@@ -56,7 +56,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 
 Add `-Hub` on the one computer that shows all machines, and `-NewWindow` to open one new, empty VS Code window.
 The script stops if desktop VS Code is missing or too old. Missing Roo Code or Azure CLI sign-in triggers a warning,
-not a stop. It removes older *Roo Hub* builds unless VS Code cannot list extensions; then it warns and leaves them.
+not a stop. It does not remove an older *Roo Hub* build; uninstall that by hand.
 Running VS Code windows load Zoo Hub on their next reload. Log: `%TEMP%\zoohub-install.log`.
 
 ## Use

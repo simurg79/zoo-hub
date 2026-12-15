@@ -29,7 +29,7 @@ function runFixture(configuration = {}, mode = 'supplied') {
   try {
     const settings = {
       codeVersion: '1.100.0', versionExit: 0, listExit: 0, installExit: 0,
-      uninstallExit: 0, azExit: 0, ciExit: 0, packageExit: 0, roo: true,
+      azExit: 0, ciExit: 0, packageExit: 0, roo: true,
       engines: '^1.90.0', ...configuration,
     };
     fs.writeFileSync(path.join(fixtureRoot, 'configuration.json'), JSON.stringify(settings));
@@ -41,7 +41,6 @@ function runFixture(configuration = {}, mode = 'supplied') {
       'if "%~1"=="--version" (echo %STAGE3_VERSION% & exit /b %STAGE3_VERSION_EXIT%)',
       'if "%~1"=="--list-extensions" goto extensions',
       'if "%~1"=="--install-extension" exit /b %STAGE3_INSTALL_EXIT%',
-      'if "%~1"=="--uninstall-extension" exit /b %STAGE3_UNINSTALL_EXIT%',
       'exit /b 99',
       ':extensions',
       'if "%STAGE3_ROO%"=="True" echo rooveterinaryinc.roo-cline',
@@ -113,6 +112,15 @@ for (const [description, configuration, message] of [
   });
 }
 
+test('preflight rejects a valid VS Code version from a failed probe before build and mutation', windowsOnly, () => {
+  const result = runFixture({ codeVersion: '1.100.0', versionExit: 7 }, 'source');
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /^FAIL  could not read the VS Code version from .+code\.cmd\r?$/m);
+  assert.match(result.calls, /code --version/);
+  assert.doesNotMatch(result.calls, /node |npm |--install-extension|--uninstall-extension|window /);
+  assert.equal(result.built, false);
+});
+
 test('supplied package engine requirement overrides checkout requirement', windowsOnly, () => {
   const result = runFixture({ engines: '^1.110.0' });
   assert.equal(result.status, 1, result.output);
@@ -132,23 +140,23 @@ test('missing Roo warns with WSL detection limitation', windowsOnly, () => {
   assert.match(result.output, /warn.*Roo inside WSL is not checked.*install Roo Code/);
 });
 
-test('failed extension listing warns and skips uncertain legacy removal', windowsOnly, () => {
+test('failed extension listing warns that Roo Code was not checked', windowsOnly, () => {
   const result = runFixture({ listExit: 1 });
   succeeded(result);
-  assert.match(result.output, /warn.*could not list VS Code extensions.*old Roo Hub build were not checked/);
-  assert.doesNotMatch(result.calls, /--uninstall-extension/);
+  assert.match(result.output, /^warn  could not list VS Code extensions, so Roo Code was not checked\r?$/m);
 });
 
-test('legacy removal precedes install and requested hub and one window follow it', windowsOnly, () => {
+test('listed Roo Hub is not uninstalled and requested hub and one window follow installation', windowsOnly, () => {
   const result = runFixture({ legacy: true, hub: true, newWindow: true });
   succeeded(result);
-  assert.match(result.calls, /--uninstall-extension example\.roo-hub[\s\S]*--install-extension[\s\S]*window .* -n/);
+  assert.doesNotMatch(result.calls, /--uninstall-extension/);
+  assert.match(result.calls, /--install-extension[\s\S]*window .* -n/);
   assert.equal((result.calls.match(/window /g) || []).length, 1);
   assert.match(result.flag, /^enabled /);
 });
 
 for (const [description, configuration] of [
-  ['installation', { installExit: 7 }], ['legacy removal', { legacy: true, uninstallExit: 8 }],
+  ['installation', { installExit: 7 }],
 ]) {
   test(`failed ${description} prevents success and optional actions`, windowsOnly, () => {
     const result = runFixture({ ...configuration, hub: true, newWindow: true });
@@ -157,7 +165,6 @@ for (const [description, configuration] of [
     assert.doesNotMatch(result.output, /done  installed/);
     assert.equal(result.flag, '');
     assert.doesNotMatch(result.calls, /window /);
-    if (configuration.uninstallExit) assert.doesNotMatch(result.calls, /--install-extension/);
   });
 }
 

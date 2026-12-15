@@ -74,14 +74,14 @@ if (-not $code) { Write-Host 'FAIL  desktop VS Code not found: install VS Code f
 $codeVer = $null
 $versionProbe = Probe { & $code --version }
 try { $codeVer = [version](($versionProbe.Out | Select-Object -First 1).Trim()) } catch { }
-if (-not $codeVer) { Write-Host "FAIL  could not read the VS Code version from $code"; exit 1 }
+if (-not $versionProbe.Ok -or -not $codeVer) { Write-Host "FAIL  could not read the VS Code version from $code"; exit 1 }
 if ($codeVer -lt $minCode) { Write-Host "FAIL  VS Code $codeVer is older than the required $minCode`: update VS Code, then run this again"; exit 1 }
 Write-Host "ok    VS Code $codeVer ($code)"
 
 # Readiness only: warnings never stop the install.
 $extProbe = Probe { & $code --list-extensions }
 $exts = $extProbe.Out
-if (-not $extProbe.Ok) { Write-Host 'warn  could not list VS Code extensions, so Roo Code and an old Roo Hub build were not checked' }
+if (-not $extProbe.Ok) { Write-Host 'warn  could not list VS Code extensions, so Roo Code was not checked' }
 elseif (-not ($exts | Where-Object { $_ -eq 'rooveterinaryinc.roo-cline' })) { Write-Host 'warn  Roo Code is not installed in desktop VS Code (Roo inside WSL is not checked): install Roo Code' }
 else { Write-Host 'ok    Roo Code installed' }
 if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
@@ -99,10 +99,6 @@ if (-not $Vsix) {
 }
 $ver = $manifest.version
 
-# Remove the former Roo Hub build so both names don't run side by side.
-foreach ($old in @($exts | Where-Object { $_ -like '*.roo-hub' })) {
-  Run "remove the old Roo Hub build ($old)" { & $code --uninstall-extension $old }
-}
 Run "install zoo-hub $ver into $code" { & $code --install-extension $Vsix --force }
 $data = Join-Path $env:LOCALAPPDATA 'ZooHub'
 New-Item -ItemType Directory -Force $data | Out-Null

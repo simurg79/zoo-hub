@@ -14,7 +14,6 @@ $env:STAGE3_INSTALL_EXIT = [string]$configuration.installExit
 $env:STAGE3_LEGACY = [string]$configuration.legacy
 $env:STAGE3_ROO = [string]$configuration.roo
 $env:STAGE3_VERSION_EXIT = [string]$configuration.versionExit
-$env:STAGE3_UNINSTALL_EXIT = [string]$configuration.uninstallExit
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 function New-Package([string]$PackagePath, [string]$Name = 'zoo-hub', [string]$Version = '9.8.7') {
   $archive = [IO.Compression.ZipFile]::Open($PackagePath, 'Create')
