@@ -8,6 +8,7 @@ class MarkdownString { constructor() { this.value = ''; } appendMarkdown(s) { th
 const state = { commands: new Map(), contexts: {}, messages: [], config: {}, extensions: {}, treeProviders: {}, statusItems: [], views: {} };
 module.exports = {
   __state: state, EventEmitter, TreeItem, ThemeIcon, ThemeColor, MarkdownString,
+  ExtensionKind: { UI: 1, Workspace: 2 },
   TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
   StatusBarAlignment: { Left: 1, Right: 2 },
   env: { machineId: 'stub-machine', remoteName: undefined },

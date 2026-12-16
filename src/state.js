@@ -89,6 +89,7 @@ function applyEvent(task, ev, now = Date.now()) {
   if (name === 'taskPaused' || name === 'taskDelegated') return setState(task, State.WaitingSubtask, now);
   if (name === 'taskCompleted') {
     if (ev.tokenUsage && typeof ev.tokenUsage.totalCost === 'number') task.costUsd = ev.tokenUsage.totalCost;
+    if (ev.isSubtask === true) task.isSubtask = true;
     return setState(task, State.Done, now);
   }
   if (name === 'taskAborted') {
@@ -134,6 +135,18 @@ function stateFromMessages(messages, fileMtimeMs, now = Date.now(), runningWindo
 }
 
 const INTERACTIVE_ASKS = new Set(['followup', 'command', 'tool', 'use_mcp_server']);
+function hasSuggestion(m) {
+  if (!m || m.ask !== 'followup' || typeof m.text !== 'string') return false;
+  try { const j = JSON.parse(m.text); return !!(j && Array.isArray(j.suggest) && j.suggest.length); } catch { return false; }
+}
+/** Roo v3.53 delays a follow-up's auto-answer only when all four hold (roo-src auto-approval/index.ts). */
+function followupDelayMs(settings, message) {
+  if (!settings || !hasSuggestion(message)) return null;
+  const s = { autoApprovalEnabled: false, alwaysAllowFollowupQuestions: false, followupAutoApproveTimeoutMs: 60000, ...settings };
+  const timeout = s.followupAutoApproveTimeoutMs ?? 60000;
+  if (s.autoApprovalEnabled !== true || s.alwaysAllowFollowupQuestions !== true || !(timeout > 0)) return null;
+  return timeout;
+}
 function askTool(m) {
   if (!m || m.ask !== 'tool' || typeof m.text !== 'string') return null;
   try { const j = JSON.parse(m.text); return j && typeof j.tool === 'string' ? j.tool : null; } catch { return null; }
@@ -176,6 +189,7 @@ function savedState(messages, history, fileMtimeMs, now = Date.now(), opts = {})
     if (tool === 'newTask') return { ...base, state: State.WaitingSubtask, detail: null, recheckAt: null };
     if (last.isAnswered === true || (last.ask === 'command' && outputAfter)) return { ...base, state: recent ? State.Running : State.Unknown, detail: null, recheckAt: runningCheck };
     const ts = typeof last.ts === 'number' ? last.ts : fileMtimeMs;
+    if (opts.deferFollowup && opts.deferFollowup(last)) return { ...base, recheckAt: null, deferredAsk: last, askTs: ts };
     if (now - ts < askGraceMs) return { ...base, state: State.Running, detail: null, recheckAt: ts + askGraceMs + 500 }; // may be auto-approved
     return { ...base, recheckAt: null };
   }
@@ -191,4 +205,4 @@ function mergeReports(a, b) {
   return (b.stateSince || 0) > (a.stateSince || 0) ? b : a;
 }
 
-module.exports = { State, ATTENTION, classifyAsk, newTask, askDetail, applyEvent, stateFromMessages, savedState, mergeReports, cleanTitle };
+module.exports = { State, ATTENTION, classifyAsk, newTask, askDetail, applyEvent, stateFromMessages, savedState, mergeReports, cleanTitle, followupDelayMs, hasSuggestion };

@@ -3,7 +3,9 @@ const net = require('net');
 const fs = require('fs');
 const crypto = require('crypto');
 const { EventEmitter } = require('events');
-const { SCHEMA, ndjson, sleep, median, pushCapped } = require('./protocol');
+const { SCHEMA, ndjson, median, pushCapped } = require('./protocol');
+
+const INCOMPATIBLE_RETRY_MS = 5 * 60000;
 
 function tryDirect(port, timeoutMs) {
   return new Promise((resolve) => {
@@ -32,18 +34,26 @@ class HubLink extends EventEmitter {
     this.log = o.log; this.identity = o.identity; this.getWindows = o.getWindows; this.port = o.port;
     this.useTunnel = o.useTunnel !== false; this.tokenSource = o.tokenSource; this.tunnelLabel = o.tunnelLabel;
     this.heartbeatMs = o.heartbeatMs || 15000; this.version = o.version; this.connectTimeoutMs = o.connectTimeoutMs || 45000;
+    this.wslDistro = typeof o.wslDistro === 'string' ? o.wslDistro : null; this.relayOnly = this.wslDistro !== null;
     this.state = 'idle'; this.via = null; this.lastError = null; this.connectedAt = null;
     this.write = null; this.stream = null; this.stopped = false; this.offsets = []; this.rtts = []; this.directBlockedUntil = 0;
+    this.wake = null;
+  }
+  pause(ms) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { this.wake = null; resolve(); }, ms);
+      this.wake = () => { clearTimeout(timer); this.wake = null; resolve(); };
+    });
   }
   status() { return { state: this.state, via: this.via, lastError: this.lastError, rttMs: median(this.rtts), connectedAt: this.connectedAt }; }
   setState(s, err) { this.state = s; if (err !== undefined) this.lastError = err; this.emit('status'); }
   start() { this.loop().catch((e) => this.log.error(`hub link stopped unexpectedly: ${(e && e.stack) || e}`)); }
-  stop() { this.stopped = true; if (this.stream) this.stream.destroy(); this.setState('stopped'); }
+  stop() { this.stopped = true; if (this.stream) this.stream.destroy(); if (this.wake) this.wake(); this.setState('stopped'); }
 
   async loop() {
     let backoff = 1000;
     while (!this.stopped) {
-      let conn = null;
+      let conn = null; let incompatible = false;
       try {
         this.setState('connecting');
         conn = await this.connect();
@@ -52,20 +62,22 @@ class HubLink extends EventEmitter {
         await this.session(conn);
       } catch (e) {
         if (this.stopped) break;
-        this.setState('waiting', e.message);
-        this.log.info(`hub connection: ${e.message}; retrying in ${Math.round(backoff / 1000)} s`);
+        incompatible = e.incompatible === true;
+        this.setState(incompatible ? 'incompatible' : 'waiting', e.message);
+        if (!incompatible) this.log.info(`hub connection: ${e.message}; retrying in ${Math.round(backoff / 1000)} s`);
       } finally {
         if (conn) conn.dispose();
         this.write = null; this.stream = null;
       }
       if (this.stopped) break;
-      await sleep(backoff + Math.floor(Math.random() * 500));
+      if (incompatible) { await this.pause(INCOMPATIBLE_RETRY_MS); continue; }
+      await this.pause(backoff + Math.floor(Math.random() * 500));
       backoff = Math.min(backoff * 2, /not found/.test(this.lastError || '') ? 60000 : 30000);
     }
   }
 
   async connect() {
-    if (Date.now() >= this.directBlockedUntil) {
+    if (!this.relayOnly && Date.now() >= this.directBlockedUntil) {
       const s = await tryDirect(this.port, 1500);
       if (s) return { stream: s, via: 'direct', dispose: () => s.destroy() };
     }
@@ -90,7 +102,20 @@ class HubLink extends EventEmitter {
       };
       stream.on('close', () => finish(null));
       stream.on('error', (e) => finish(e));
+      const incompatible = (why) => {
+        const e = new Error(`${why}; this window's Zoo Hub ${this.version || '?'} uses schema ${SCHEMA}`);
+        e.incompatible = true;
+        this.log.warn(`hub connection: ${e.message}; retrying in 5 minutes`);
+        stream.destroy();
+        finish(e);
+      };
       const write = ndjson(stream, (m) => {
+        if (done) return;
+        if (m.type === 'reject') { incompatible(`the hub rejected this machine (hub schema ${m.hubSchema})`); return; }
+        if (m.type === 'welcome' && !welcomed && m.schema !== SCHEMA) {
+          incompatible(`the hub uses schema ${m.schema === undefined ? 'unknown' : m.schema}`);
+          return;
+        }
         if (m.type === 'welcome' && !welcomed) {
           welcomed = true; clearTimeout(welcomeTimer); lastPong = Date.now();
           this.via = via; this.connectedAt = Date.now(); this.write = write;
@@ -108,7 +133,9 @@ class HubLink extends EventEmitter {
           }
         }
       }, (e) => this.log.warn(`bad message from the hub: ${e.message}`));
-      write({ type: 'hello', role: 'uplink', schema: SCHEMA, machineId: this.identity.machineId, machineLabel: this.identity.machineLabel, host: this.identity.host, beaconVersion: this.version });
+      const hello = { type: 'hello', role: 'uplink', schema: SCHEMA, machineId: this.identity.machineId, machineLabel: this.identity.machineLabel, host: this.identity.host, beaconVersion: this.version, heartbeatMs: this.heartbeatMs };
+      if (this.wslDistro !== null) hello.wslDistro = this.wslDistro;
+      write(hello);
       welcomeTimer = setTimeout(() => {
         if (via === 'direct') this.directBlockedUntil = Date.now() + 5 * 60000; // something else owns the port
         stream.destroy();
@@ -142,6 +169,7 @@ class MachineLink extends EventEmitter {
     this.role = 'starting'; this.stopped = false; this.server = null; this.memberSock = null; this.memberWrite = null;
     this.windows = new Map(); this.hub = null; this.retryTimer = null; this.members = new Set(); this.warmTimer = null;
     this.diskDir = o.diskDir || null; this.disk = null; this.diskJson = new Map(); this.diskTimer = null;
+    this.diskOptions = o.diskOptions || null;
   }
   status() { return { role: this.role, windows: this.role === 'uplink' ? this.windows.size : null, hub: this.hub ? this.hub.status() : null }; }
   start() { this.stopped = false; this.tryLead(); }

@@ -1,6 +1,7 @@
 'use strict';
 const vscode = require('vscode');
 const { ATTENTION } = require('./state');
+const { machineName } = require('./notify');
 const { STATE_TEXT, STATE_ICON, fmtAge, oneLine, baseName } = require('./ui');
 
 const STATE_ORDER = { needs_answer: 0, needs_approval: 0, stuck: 1, interrupted: 2, running: 3, waiting_subtask: 4, unknown: 5, done: 6, aborted: 7 };
@@ -18,7 +19,9 @@ const needs = (n) => `${n} need${n === 1 ? 's' : ''} you`;
 
 function buildTree(state, aliases, now = Date.now()) {
   if (!state) return [infoNode('Starting the hub…', 'loading~spin', 'info:start')];
+  if (state.incompatible) return [infoNode(`Incompatible hub version: ${oneLine(state.incompatible, 140)}; update Zoo Hub in every window`, 'warning', 'info:incompatible')];
   const out = [];
+  if (state.hubDisconnected) out.push(infoNode('Hub disconnected: machine status is paused until the hub can check again', 'debug-disconnect', 'info:hub-disconnected'));
   const t = state.tunnel || {};
   if (t.state && t.state !== 'hosting' && t.state !== 'disabled') {
     out.push(infoNode(`Hub tunnel: ${t.state}${t.error ? ` — ${oneLine(t.error, 140)}` : ''}`, t.state === 'error' ? 'warning' : 'loading~spin', 'info:tunnel'));
@@ -31,18 +34,21 @@ function buildTree(state, aliases, now = Date.now()) {
 }
 
 function machineNode(m, aliases, now) {
-  const attn = m.online ? attentionOf(m) : 0;
+  const attn = attentionOf(m);
   const name = labelOf(m, aliases);
   const item = new vscode.TreeItem(name, vscode.TreeItemCollapsibleState.Expanded);
   const nWin = m.windows.length;
-  item.description = m.online
-    ? `${nWin} window${nWin === 1 ? '' : 's'}${attn ? ` · ${needs(attn)}` : ''}`
-    : `offline ${fmtAge(now - (m.offlineSince || m.lastSeen))}`;
-  item.iconPath = !m.online ? icon('debug-disconnect', 'disabledForeground') : attn ? icon('bell-dot', 'charts.yellow') : icon('vm-active', 'charts.green');
+  const wsl = typeof m.wslDistro === 'string' ? `WSL${m.wslDistro ? ` ${m.wslDistro}` : ''} · ` : '';
+  const late = m.online && m.status === 'late' ? 'late · ' : '';
+  item.description = wsl + (m.online
+    ? `${late}${nWin} window${nWin === 1 ? '' : 's'}${attn ? ` · ${needs(attn)}` : ''}`
+    : `offline ${fmtAge(now - (m.offlineSince || m.lastSeen))}${attn ? ` · ${needs(attn)}` : ''}`);
+  item.iconPath = !m.online ? icon('debug-disconnect', 'disabledForeground') : late ? icon('watch', 'charts.orange') : attn ? icon('bell-dot', 'charts.yellow') : icon('vm-active', 'charts.green');
   item.contextValue = m.online ? 'machine' : 'machine-offline';
   item.id = `m:${m.machineId}`;
   const tip = new vscode.MarkdownString();
-  tip.appendMarkdown(`**${name}**  \nComputer: \`${m.host || '?'}\`  \nZoo Hub ${m.beaconVersion || '?'}  \n${m.online ? 'Online' : 'Offline: tasks show their last known state'} · last heard ${fmtAge(now - m.lastSeen)}`);
+  const statusLine = !m.online ? 'Offline: tasks show their last known state' : late ? 'Late: missed check-ins, may reconnect' : 'Online';
+  tip.appendMarkdown(`**${name}**${wsl ? `  \n${wsl.slice(0, -3)}` : ''}  \nComputer: \`${m.host || '?'}\`  \nZoo Hub ${m.beaconVersion || '?'}  \n${statusLine} · last heard ${fmtAge(now - m.lastSeen)}`);
   item.tooltip = tip;
   const windows = [...m.windows].sort((a, b) => baseName(a.workspace).localeCompare(baseName(b.workspace)));
   const children = windows.map((w) => windowNode(m, w, now));
@@ -87,16 +93,18 @@ function taskNode(m, w, t, kids, order, seen, now) {
   const tip = new vscode.MarkdownString();
   tip.appendMarkdown(`**${STATE_TEXT[t.state] || t.state}** for ${fmtAge(now - t.stateSince)}${m.online ? '' : ' (machine offline: last known state)'}\n\n`);
   if (t.detail) tip.appendCodeblock(t.detail, 'text');
-  tip.appendMarkdown(`\n${t.title ? `Task: ${t.title}  \n` : ''}Machine: ${m.label || m.host || '?'}  \nFolder: ${w.workspace || '—'}${t.mode ? `  \nMode: ${t.mode}` : ''}${typeof t.costUsd === 'number' ? `  \nCost so far: $${t.costUsd.toFixed(2)}` : ''}  \nTask id: \`${t.taskId}\``);
+  const machine = machineName({ label: m.label || m.host || '?', wslDistro: m.wslDistro });
+  tip.appendMarkdown(`\n${t.title ? `Task: ${t.title}  \n` : ''}Machine: ${machine}  \nFolder: ${w.workspace || '—'}${t.mode ? `  \nMode: ${t.mode}` : ''}${typeof t.costUsd === 'number' ? `  \nCost so far: $${t.costUsd.toFixed(2)}` : ''}  \nTask id: \`${t.taskId}\``);
   item.tooltip = tip;
   return { kind: 'task', item, children: childNodes };
 }
 
 function statusText(state) {
   if (!state) return { text: '$(loading~spin) Zoo Hub', tooltip: 'Zoo Hub is starting', attn: 0 };
+  if (state.incompatible) return { text: '$(warning) Zoo Hub', tooltip: `Zoo Hub: incompatible hub version (${oneLine(state.incompatible, 120)})`, attn: 0 };
   let attn = 0; let offline = 0;
   const machines = state.machines || [];
-  for (const m of machines) { if (!m.online) { offline++; continue; } attn += attentionOf(m); }
+  for (const m of machines) { if (!m.online) offline++; attn += attentionOf(m); }
   const t = state.tunnel || {};
   const tunnelBad = t.state === 'error';
   let text = attn ? `$(bell-dot) ${attn}` : '$(check) Roo';

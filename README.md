@@ -1,9 +1,8 @@
 # Zoo Hub
 
-One view of your [Roo Code](https://github.com/RooCodeInc/Roo-Code) tasks across all your machines (Dev Boxes,
-workstations, your laptop), with a notification when a task asks a question, needs approval, gets stuck or finishes,
-or when a machine goes offline. Support for [Zoo Code](https://github.com/Zoo-Code-Org/Zoo-Code), the community fork
-that continues Roo Code, is planned.
+See [Roo Code](https://github.com/RooCodeInc/Roo-Code) tasks across Dev Boxes, workstations, your laptop and WSL
+in one view. Get notified when tasks ask a question, need approval, get stuck or finish.
+Support for [Zoo Code](https://github.com/Zoo-Code-Org/Zoo-Code), the community fork that continues Roo Code, is planned.
 
 > **Status: early prototype (v0.1.0).** Tested on three Windows machines under its earlier name, Roo Hub. Known
 > issues are listed in [docs/review.md](docs/review.md). Not affiliated with or endorsed by the Roo Code or Zoo Code
@@ -29,9 +28,12 @@ To build:
 
 To run:
 
-- Windows, desktop VS Code 1.90 or later, Roo Code 3.53.x.
-- Azure CLI signed in (`az login`) with a Microsoft Entra account that can use Dev Tunnels. Alternatively, sign in
-  with *Zoo Hub: Sign in with your Microsoft account*.
+- Regular desktop VS Code 1.90 or later on Windows, including WSL windows; Roo Code 3.53.x.
+- On Windows and in each monitored WSL distribution, sign in with `az login` using a Microsoft Entra account
+  with Dev Tunnels access, or use *Zoo Hub: Sign in with your Microsoft account*.
+
+Insiders, extra profiles, browser sessions, and SSH, Dev Container and Remote Tunnels windows are unsupported;
+their tasks do not appear on the hub. Non-WSL remote windows log "not supported".
 
 ## Build
 
@@ -45,8 +47,9 @@ Deletes existing `zoo-hub-*.vsix` files in the repo root, installs recorded depe
 
 ## Install
 
-Install the built `.vsix` into desktop VS Code on Windows; do not install Zoo Hub inside WSL. Open VS Code windows
-load it on their next reload. WSL windows do not load it yet; support for Roo Code in WSL is planned.
+Install the built `.vsix` in desktop VS Code on Windows and inside each WSL distribution you want to monitor.
+Each distribution appears as its own machine. Open windows load the installed version on reload.
+The hub runs only in a Windows window.
 
 ## Use
 
@@ -54,13 +57,16 @@ load it on their next reload. WSL windows do not load it yet; support for Roo Co
   command waiting for approval, or its completion summary.
 - To move the hub, run *Zoo Hub: Stop showing all machines on this computer (disable hub)* on the old computer, then
   *Zoo Hub: Show all machines on this computer (enable hub)* on the new one. Enable it on one computer only.
-- Diagnostics: *Zoo Hub: Show connection status*, *Zoo Hub: Show log*, `scripts\status.ps1`, and
-  `%LOCALAPPDATA%\ZooHub\logs`.
+- Machines show *Late* after 3 missed check-ins and *Offline* after 10, without alerts. The view shows
+  **Hub disconnected** when the hub cannot check machines because its tunnel is down or the computer slept.
+- Diagnostics: *Zoo Hub: Show connection status* (also lists windows that still need a reload after an update),
+  *Zoo Hub: Show log*, `scripts\status.ps1`, `%LOCALAPPDATA%\ZooHub\logs`, and inside WSL
+  `~/.local/share/ZooHub/logs`.
 
 ## Limitations in v0.1.0
 
 - View only: you answer a task in that machine's VS Code.
-- Notifications appear in one window on the hub computer.
+- Notifications appear in every VS Code window on the hub computer, plus one Windows notification.
 - See [docs/review.md](docs/review.md) for the full list and suggested fixes.
 
 ## Development

@@ -2,7 +2,7 @@
 const os = require('os');
 const path = require('path');
 
-const SCHEMA = 1;
+const SCHEMA = 2;
 const DEFAULT_HUB_PORT = 47116;
 const DEFAULT_TUNNEL_LABEL = 'zoohub-ext';
 const DEVTUNNELS_RESOURCE = '46da2f7e-b5ef-422a-88d4-2a7f9de6a0b2';
