@@ -10,7 +10,8 @@ const isWindows = process.platform === 'win32';
 
 function findPython() {
   for (const candidate of ['python', 'python3']) {
-    const probe = spawnSync(candidate, ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8', windowsHide: true });
+    const probe = spawnSync(candidate, ['-c', 'import sys; assert sys.version_info >= (3, 10); print(sys.executable)'],
+      { encoding: 'utf8', windowsHide: true });
     if (probe.status === 0) return probe.stdout.trim();
   }
   throw new Error('Python 3.10 or later is required to run the build tests');

@@ -71,6 +71,8 @@ def main():
     if not vsix.is_file():
         fail(f"package step did not write {vsix}")
     status(f"ok    built zoo-hub {version}")
+    # Redirected stdout otherwise uses the ANSI code page and fails on non-ANSI checkout paths.
+    sys.stdout.reconfigure(encoding="utf-8")
     print(vsix, flush=True)
 
 
