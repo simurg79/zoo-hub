@@ -163,7 +163,7 @@
     }
   },
   "scripts": {
-    "test": "node --test --test-concurrency=1 test/unit.test.js test/e2e.test.js test/activate.test.js test/stage3.test.js"
+    "test": "node --test --test-concurrency=1 test/unit.test.js test/e2e.test.js test/activate.test.js test/build.test.js"
   },
   "dependencies": {
     "@microsoft/dev-tunnels-connections": "1.3.82",

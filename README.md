@@ -25,7 +25,7 @@ Details: [design](docs/design.md) · [design and implementation review](docs/rev
 
 To build:
 
-- Windows PowerShell 5.1, Node.js 22 or later and npm, with access to the npm registry.
+- Python 3.10 or later, Node.js 22 or later and npm, with access to the npm registry.
 
 To run:
 
@@ -35,29 +35,18 @@ To run:
 
 ## Build
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+```shell
+python scripts/build.py
 ```
 
-This first deletes existing `zoo-hub-*.vsix` files in the repo root, installs recorded dependencies (`npm ci`),
-then writes `zoo-hub-<version>.vsix` there without changing VS Code. Every CI run builds the same package
-(see the run's artifacts). Log: `%TEMP%\zoohub-build.log`.
+Deletes existing `zoo-hub-*.vsix` files in the repo root, installs recorded dependencies (`npm ci`), then writes
+`zoo-hub-<version>.vsix` there and prints its path without changing VS Code. CI builds the same package
+(see run artifacts). Log: `zoohub-build.log` in the system temp folder.
 
 ## Install
 
-Install on Windows, also when you use Roo Code in WSL windows; do not install Zoo Hub inside WSL.
-
-```powershell
-# Install a package you built or downloaded (no build tools needed):
-powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Vsix zoo-hub-0.1.0.vsix
-# Or build from this checkout, then install:
-powershell -ExecutionPolicy Bypass -File scripts\install.ps1
-```
-
-Add `-Hub` on the one computer that shows all machines, and `-NewWindow` to open one new, empty VS Code window.
-The script stops if desktop VS Code is missing or too old. Missing Roo Code or Azure CLI sign-in triggers a warning,
-not a stop. It does not remove an older *Roo Hub* build; uninstall that by hand.
-Running VS Code windows load Zoo Hub on their next reload. Log: `%TEMP%\zoohub-install.log`.
+Install the built `.vsix` into desktop VS Code on Windows; do not install Zoo Hub inside WSL. Open VS Code windows
+load it on their next reload. WSL windows do not load it yet; support for Roo Code in WSL is planned.
 
 ## Use
 
@@ -76,8 +65,8 @@ Running VS Code windows load Zoo Hub on their next reload. Log: `%TEMP%\zoohub-i
 
 ## Development
 
-```powershell
-npm test                                   # unit, end-to-end and activation tests; VS Code is stubbed
+```shell
+npm test                                   # unit, end-to-end, activation and build tests; VS Code is stubbed
 node --test prototype/test/state.test.js   # state tests of the transport prototype
 ```
 
