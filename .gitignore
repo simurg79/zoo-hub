@@ -2,3 +2,10 @@ node_modules/
 *.vsix
 *.log
 MANIFEST.txt
+.roo
+.roomodes
+.clinerules
+.rooignore
+myplans
+myscripts
+.rooInclude
