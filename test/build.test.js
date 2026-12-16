@@ -57,7 +57,7 @@ function runBuild(configuration = {}) {
   const fixtureRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'zoohub-build-test-')));
   try {
     const settings = { nodeVersion: 'v22.0.0', ciExit: 0, packageExit: 0, ...configuration };
-    const checkout = path.join(fixtureRoot, 'checkout');
+    const checkout = path.join(fixtureRoot, settings.unicodeCheckout ? 'checkout-\u6d4b\u8bd5-\u03a9' : 'checkout');
     fs.mkdirSync(path.join(checkout, 'scripts'), { recursive: true });
     fs.copyFileSync(path.join(repositoryRoot, 'scripts', 'build.py'), path.join(checkout, 'scripts', 'build.py'));
     fs.copyFileSync(path.join(repositoryRoot, 'package.json'), path.join(checkout, 'package.json'));
@@ -77,7 +77,7 @@ function runBuild(configuration = {}) {
     const environment = {
       ...process.env, PATH: [binDirectory, ...systemPath].join(path.delimiter),
       TEMP: temp, TMP: temp, TMPDIR: temp, BUILD_TEST_SETTINGS: settingsFile, BUILD_TEST_CALLS: calls,
-      PYTHONDONTWRITEBYTECODE: '1',
+      PYTHONDONTWRITEBYTECODE: '1', PYTHONIOENCODING: 'ascii', PYTHONUTF8: '0',
     };
     delete environment.Path;
     const result = spawnSync(python, [path.join(checkout, 'scripts', 'build.py')], {
@@ -107,6 +107,14 @@ test('build uses locked install then local packaging, removes stale output and p
     path.join(result.checkout, 'zoo-hub-0.1.0.vsix').toLowerCase());
   assert.match(result.stderr, /ok    built zoo-hub 0\.1\.0/);
   assert.equal(result.log, true);
+});
+
+test('build prints a non-ANSI checkout path as UTF-8 even with ASCII redirected stdout', () => {
+  const result = runBuild({ unicodeCheckout: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), path.join(result.checkout, 'zoo-hub-0.1.0.vsix'));
+  assert.equal(result.built, true);
+  assert.equal(result.stale, false);
 });
 
 for (const [description, configuration, message] of [

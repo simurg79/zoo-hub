@@ -45,8 +45,8 @@ Deletes existing `zoo-hub-*.vsix` files in the repo root, installs recorded depe
 
 ## Install
 
-Install the built `.vsix` into desktop VS Code on Windows, even for Roo Code in WSL; do not install Zoo Hub inside
-WSL. Open VS Code windows load it on their next reload.
+Install the built `.vsix` into desktop VS Code on Windows; do not install Zoo Hub inside WSL. Open VS Code windows
+load it on their next reload. WSL windows do not load it yet; support for Roo Code in WSL is planned.
 
 ## Use
 
