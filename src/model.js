@@ -119,7 +119,7 @@ class HubModel {
       if (wallStep > SWEEP_GAP_MS || monoStep > SWEEP_GAP_MS || Math.abs(wallStep - monoStep) > SWEEP_GAP_MS) normal = false;
     }
     if (!normal) {
-      for (const m of this.machines.values()) m.lastSeen += wallStep;
+      for (const m of this.machines.values()) m.lastSeen = Math.min(wallNow, m.lastSeen + wallStep);
       this.hubDisconnected = true;
       return [];
     }

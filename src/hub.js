@@ -80,9 +80,12 @@ class HubRole extends EventEmitter {
    * Use window-local stateSince: offset changes shift the converted value. */
   releaseDue(now) {
     const due = [];
+    const attention = this.notifyConfig().attention;
     for (const [key, d] of this.pending) {
       const t = this.model.findTask(d.machineId, d.windowId, d.taskId);
-      if (!t || t.state !== d.state || t.localSince !== d.localSince) { this.pending.delete(key); continue; }
+      if (!attention || !t || t.state !== d.state) { this.pending.delete(key); continue; }
+      // A replacement follow-up keeps the state without a transition; keep one alert for the waiting period.
+      if (t.localSince !== d.localSince) d.localSince = t.localSince;
       if (typeof t.alertAfter === 'number' && t.alertAfter > now) continue;
       this.pending.delete(key);
       due.push({ level: d.level, text: d.text, key: d.key });
