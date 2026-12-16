@@ -13,7 +13,8 @@ const link = (pipe, machine, wid, ws, tasks) => new MachineLink({
   getOwnWindow: () => ({ windowId: wid, workspace: ws, rooVersion: '3.53.7', tasks }),
   hubOptions: { port: PORT, useTunnel: false, heartbeatMs: 200, version: 'test' },
 });
-const hubRole = () => new HubRole({ log: quiet, port: PORT, useTunnel: false, version: 'test', offlineAfterMs: 1500, graceMs: 3000 });
+// Keep production ratios (Late at 3 intervals, Offline at 10); bypass the 5 s floor for the 200 ms heartbeat.
+const hubRole = () => new HubRole({ log: quiet, port: PORT, useTunnel: false, version: 'test', minHeartbeatMs: 100 });
 
 test('one uplink per machine, uplink takeover, offline detection, hub failover on the same computer', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zoohub-e2e-'));
@@ -41,9 +42,12 @@ test('one uplink per machine, uplink takeover, offline detection, hub failover o
   assert.deepEqual(trs.filter((t) => t.kind === 'offline' && t.machineId === 'A'), [], 'no false offline during takeover');
   assert.deepEqual(m(hub, 'A').windows.map((w) => w.windowId).sort(), ['a2', 'a3']);
 
-  // Machine B goes away completely: offline within the timeout.
+  // Machine B disappears: Late, then Offline, without alerts.
+  const notes = []; hub.on('notify', (x) => notes.push(...x));
   b1.stop();
+  await until(() => m(hub, 'B') && m(hub, 'B').status === 'late', 3000, 'B late');
   await until(() => m(hub, 'B') && !m(hub, 'B').online, 5000, 'B offline');
+  assert.deepEqual(notes, [], 'no alert for Late or Offline');
 
   // A second VS Code window on the hub computer: becomes a viewer of the same state.
   const hub2 = hubRole(); hub2.start();

@@ -1,24 +1,30 @@
 'use strict';
 const net = require('net');
 const { EventEmitter } = require('events');
+const { performance } = require('perf_hooks');
 const { SCHEMA, ndjson, sleep } = require('./protocol');
 const { HubModel } = require('./model');
+const { planNotifications, machineName } = require('./notify');
+
+const INCOMPATIBLE_RETRY_MS = 5 * 60000;
+const MAX_SEEN = 2000;
 
 /**
- * Hub role. The first VS Code window on the hub computer that can listen on 127.0.0.1:<port> hosts the hub
- * (state + private dev tunnel). Other windows on that computer become viewers of the host's state.
- * Emits 'state' (snapshot or null), 'transitions' (host only) and 'status'.
+ * The first hub window to listen on 127.0.0.1:<port> hosts state and the private dev tunnel; the others view its state.
+ * Emits 'state' (snapshot or null), 'transitions' (host only), 'notify' (alerts for all roles) and 'status'.
  */
 class HubRole extends EventEmitter {
   constructor(o) {
     super();
     this.log = o.log; this.port = o.port; this.useTunnel = o.useTunnel !== false; this.tokenSource = o.tokenSource;
-    this.tunnelLabel = o.tunnelLabel; this.version = o.version; this.offlineAfterMs = o.offlineAfterMs || 45000;
-    this.graceMs = o.graceMs === undefined ? 30000 : o.graceMs;
+    this.tunnelLabel = o.tunnelLabel; this.version = o.version;
+    this.minHeartbeatMs = o.minHeartbeatMs === undefined ? 5000 : o.minHeartbeatMs;
+    this.notifyConfig = o.notifyConfig || (() => ({ attention: true, done: true }));
     this.role = 'starting'; this.model = null; this.server = null; this.viewers = new Set(); this.owners = new Map(); this.sockets = new Set();
     this.tunnel = { state: this.useTunnel ? 'off' : 'disabled', tunnelId: null, error: null };
     this.viewerState = null; this.viewerSock = null; this.viewerWrite = null; this.stopped = false;
     this.sweepTimer = null; this.retryTimer = null; this.publishTimer = null; this.hostHandle = null;
+    this.pending = new Map(); this.sent = new Set(); this.rejected = new Map(); this.incompatible = null;
   }
   start() { this.stopped = false; this.tryHost(); }
   later(fn, ms) { clearTimeout(this.retryTimer); this.retryTimer = setTimeout(fn, ms); }
@@ -38,21 +44,58 @@ class HubRole extends EventEmitter {
 
   becomeHost(server) {
     if (this.stopped) { server.close(); return; }
-    this.server = server; this.role = 'host'; this.model = new HubModel();
+    this.server = server; this.role = 'host'; this.model = new HubModel({ minHeartbeatMs: this.minHeartbeatMs });
+    this.incompatible = null;
     server.on('error', (e) => this.log.warn(`hub: server error: ${e.message}`));
     this.log.info(`hub: this window hosts the hub (127.0.0.1:${this.port})`);
-    this.sweepTimer = setInterval(() => {
-      const tr = this.model.sweep(Date.now(), this.offlineAfterMs, this.graceMs);
-      for (const t of tr) {
-        const s = this.owners.get(t.machineId);
-        if (s) { this.owners.delete(t.machineId); s.destroy(); } // drop a possibly half-open stream
-        this.log.info(`hub: ${t.label} is offline (${t.reason})`);
-      }
-      if (tr.length) { this.emit('transitions', tr); this.schedulePublish(); }
-    }, 1000);
+    this.sweepTimer = setInterval(() => this.sweep(Date.now(), performance.now()), 1000);
     if (this.useTunnel) this.hostLoop().catch((e) => this.log.error(`hub: tunnel loop stopped: ${(e && e.stack) || e}`));
     this.emit('status');
     this.schedulePublish(0);
+  }
+
+  sweep(wallNow, monoNow) {
+    const wasDisconnected = this.model.hubDisconnected;
+    const tunnelOk = !this.useTunnel || this.tunnel.state === 'hosting';
+    const tr = this.model.sweep(wallNow, monoNow, tunnelOk);
+    for (const t of tr) {
+      if (t.kind !== 'offline') continue;
+      const s = this.owners.get(t.machineId);
+      if (s) { this.owners.delete(t.machineId); s.destroy(); } // drop a possibly half-open stream
+      this.log.info(`hub: ${t.label} is offline (${t.reason})`);
+    }
+    if (tr.length) this.onTransitions(tr);
+    this.releaseDue(wallNow);
+    if (tr.length || wasDisconnected !== this.model.hubDisconnected) this.schedulePublish();
+  }
+
+  onTransitions(tr) {
+    this.emit('transitions', tr);
+    const { items, deferred } = planNotifications(tr, this.notifyConfig());
+    for (const d of deferred) this.pending.set(d.key, d);
+    this.deliver(items);
+  }
+
+  /** Release alerts at the current task's due time if its state still matches.
+   * Use window-local stateSince: offset changes shift the converted value. */
+  releaseDue(now) {
+    const due = [];
+    for (const [key, d] of this.pending) {
+      const t = this.model.findTask(d.machineId, d.windowId, d.taskId);
+      if (!t || t.state !== d.state || t.localSince !== d.localSince) { this.pending.delete(key); continue; }
+      if (typeof t.alertAfter === 'number' && t.alertAfter > now) continue;
+      this.pending.delete(key);
+      due.push({ level: d.level, text: d.text, key: d.key });
+    }
+    this.deliver(due);
+  }
+
+  deliver(items) {
+    const fresh = items.filter((n) => !this.sent.has(n.key));
+    if (!fresh.length) return;
+    for (const n of fresh) { this.sent.add(n.key); if (this.sent.size > MAX_SEEN) this.sent.delete(this.sent.values().next().value); }
+    for (const w of this.viewers) w({ type: 'notify', items: fresh });
+    this.emit('notify', fresh);
   }
 
   setTunnel(p) { this.tunnel = { ...this.tunnel, ...p }; this.schedulePublish(); this.emit('status'); }
@@ -93,6 +136,19 @@ class HubRole extends EventEmitter {
     }
   }
 
+  reject(sock, write, m) {
+    const peer = m.role === 'uplink' && typeof m.machineId === 'string' && m.machineId ? m.machineId : `viewer, schema ${m.schema}`;
+    const sig = `${m.schema}|${m.beaconVersion || m.version || ''}`;
+    if (!this.rejected.has(peer) || this.rejected.get(peer).sig !== sig) {
+      const name = m.machineLabel || peer;
+      this.log.warn(`hub: rejected ${name}: protocol schema ${m.schema === undefined ? 'missing' : m.schema}, hub schema ${SCHEMA} (peer Zoo Hub ${m.beaconVersion || m.version || '?'})`);
+    }
+    this.rejected.set(peer, { sig, name: m.machineLabel || peer, schema: m.schema, version: m.beaconVersion || m.version || null });
+    write({ type: 'reject', reason: 'schema', hubSchema: SCHEMA });
+    sock.end();
+    setTimeout(() => sock.destroy(), 1000).unref();
+  }
+
   onConn(sock) {
     let kind = null; let machineId = null;
     this.sockets.add(sock);
@@ -101,22 +157,30 @@ class HubRole extends EventEmitter {
       const now = Date.now();
       if (!kind) {
         if (m.type !== 'hello') { sock.destroy(); return; }
-        if (m.role === 'viewer') { kind = 'viewer'; this.viewers.add(write); write({ type: 'state', state: this.snapshot() }); return; }
+        if (m.schema !== SCHEMA) { kind = 'rejected'; this.reject(sock, write, m); return; }
+        if (m.role === 'viewer') {
+          kind = 'viewer'; this.viewers.add(write);
+          write({ type: 'welcome', schema: SCHEMA, hubVersion: this.version });
+          write({ type: 'state', state: this.snapshot() });
+          return;
+        }
         if (m.role === 'uplink' && typeof m.machineId === 'string' && m.machineId) {
           kind = 'uplink'; machineId = m.machineId;
+          this.rejected.delete(machineId);
           const prev = this.owners.get(machineId);
           this.owners.set(machineId, sock);
           if (prev && prev !== sock) prev.destroy(); // a reconnect supersedes a half-open old stream
           const tr = this.model.hello(machineId, m, now);
           write({ type: 'welcome', schema: SCHEMA, hubTime: now, hubVersion: this.version });
           this.log.info(`hub: ${m.machineLabel || machineId} connected (Zoo Hub ${m.beaconVersion || '?'})`);
-          if (tr.length) this.emit('transitions', tr);
+          if (tr.length) this.onTransitions(tr);
           this.schedulePublish();
           return;
         }
         sock.destroy();
         return;
       }
+      if (kind === 'rejected') return;
       if (kind === 'viewer') { if (m.type === 'forget' && typeof m.machineId === 'string') this.forget(m.machineId); return; }
       if (this.owners.get(machineId) !== sock) return; // superseded stream: ignore
       let tr = [];
@@ -124,17 +188,13 @@ class HubRole extends EventEmitter {
       else if (m.type === 'machineSync') tr = this.model.sync(machineId, m.windows, m.clockOffsetMs, now);
       else if (m.type === 'window') tr = this.model.window(machineId, m, m.clockOffsetMs, now);
       else if (m.type === 'windowGone') tr = this.model.windowGone(machineId, m.windowId, now);
-      if (tr.length) this.emit('transitions', tr);
+      if (tr.length) this.onTransitions(tr);
       if (m.type !== 'ping' || tr.length) this.schedulePublish();
     }, (e) => this.log.warn(`hub: message handling failed: ${e.message}`));
     sock.on('close', () => {
       this.sockets.delete(sock);
       if (kind === 'viewer') this.viewers.delete(write);
-      if (kind === 'uplink' && this.owners.get(machineId) === sock) {
-        this.owners.delete(machineId);
-        if (this.model) this.model.disconnected(machineId, Date.now());
-        this.schedulePublish();
-      }
+      if (kind === 'uplink' && this.owners.get(machineId) === sock) { this.owners.delete(machineId); this.schedulePublish(); }
     });
   }
 
@@ -143,27 +203,45 @@ class HubRole extends EventEmitter {
     this.role = 'viewer';
     const sock = net.connect({ port: this.port, host: '127.0.0.1' });
     this.viewerSock = sock;
+    let welcomed = false; let incompatible = false;
     sock.on('error', () => {});
-    const write = ndjson(sock, (m) => { if (m.type === 'state') { this.viewerState = m.state; this.emit('state', m.state); } });
+    const giveUp = (why) => {
+      incompatible = true;
+      this.incompatible = why;
+      this.log.warn(`hub: ${why}; this window's Zoo Hub ${this.version || '?'} uses schema ${SCHEMA}; retrying in 5 minutes`);
+      sock.destroy();
+    };
+    const write = ndjson(sock, (m) => {
+      if (incompatible) return;
+      if (m.type === 'reject') { giveUp(`the hub on this computer rejected this window (hub schema ${m.hubSchema})`); return; }
+      if (m.type === 'welcome') {
+        if (m.schema !== SCHEMA) { giveUp(`the hub on this computer uses schema ${m.schema === undefined ? 'unknown' : m.schema}`); return; }
+        welcomed = true; this.incompatible = null; return;
+      }
+      if (!welcomed) { giveUp('the hub on this computer uses an older schema (state sent before welcome)'); return; }
+      if (m.type === 'state') { this.viewerState = m.state; this.emit('state', m.state); }
+      else if (m.type === 'notify' && Array.isArray(m.items)) this.emit('notify', m.items);
+    });
     sock.once('connect', () => {
       this.viewerWrite = write;
       this.log.info('hub: another VS Code window on this computer hosts the hub; this window shows its view');
-      write({ type: 'hello', role: 'viewer', schema: SCHEMA });
+      write({ type: 'hello', role: 'viewer', schema: SCHEMA, version: this.version });
       this.emit('status');
     });
     sock.on('close', () => {
       if (this.viewerSock === sock) { this.viewerSock = null; this.viewerWrite = null; }
       if (this.stopped) return;
-      this.viewerState = null; this.role = 'starting';
+      this.viewerState = null; this.role = incompatible ? 'incompatible' : 'starting';
       this.emit('state', null); this.emit('status');
-      this.later(() => this.tryHost(), 300 + Math.floor(Math.random() * 1500));
+      this.later(() => this.tryHost(), incompatible ? INCOMPATIBLE_RETRY_MS : 300 + Math.floor(Math.random() * 1500));
     });
   }
 
   snapshot() {
     if (this.role === 'viewer') return this.viewerState;
+    if (this.role === 'incompatible') return { incompatible: this.incompatible, machines: [] };
     if (this.role !== 'host' || !this.model) return null;
-    return { role: 'host', hubTime: Date.now(), hubVersion: this.version, tunnel: this.tunnel, machines: this.model.toJSON() };
+    return { role: 'host', hubTime: Date.now(), hubVersion: this.version, tunnel: this.tunnel, hubDisconnected: this.model.hubDisconnected, machines: this.model.toJSON() };
   }
 
   schedulePublish(delay = 250) {
@@ -185,9 +263,26 @@ class HubRole extends EventEmitter {
     }
   }
 
+  /** Observed windows with a different Zoo Hub version; unseen windows are unknown. */
+  staleWindows() {
+    if (!this.model) return [];
+    const out = [];
+    for (const m of this.model.toJSON()) {
+      for (const w of m.windows) {
+        if (w.source === 'disk' || w.zooHubVersion === this.version) continue;
+        out.push({ machine: machineName(m), workspace: w.workspace, version: w.zooHubVersion || 'unknown' });
+      }
+    }
+    return out;
+  }
+
   status() {
-    const s = { role: this.role, tunnel: this.tunnel };
-    if (this.model) s.machines = this.model.toJSON().map((m) => ({ label: m.label, online: m.online, windows: m.windows.length, tasks: m.windows.reduce((n, w) => n + w.tasks.length, 0) }));
+    const s = { role: this.role, tunnel: this.tunnel, incompatible: this.incompatible };
+    if (this.model) {
+      s.machines = this.model.toJSON().map((m) => ({ label: m.label, status: m.status, online: m.online, windows: m.windows.length, tasks: m.windows.reduce((n, w) => n + w.tasks.length, 0) }));
+      s.rejected = [...this.rejected.values()];
+      s.staleWindows = this.staleWindows();
+    }
     return s;
   }
 
@@ -196,7 +291,7 @@ class HubRole extends EventEmitter {
     clearTimeout(this.retryTimer); clearInterval(this.sweepTimer); clearTimeout(this.publishTimer);
     if (this.hostHandle) { this.hostHandle.dispose(); this.hostHandle = null; }
     for (const s of this.sockets) s.destroy();
-    this.sockets.clear(); this.owners.clear(); this.viewers.clear();
+    this.sockets.clear(); this.owners.clear(); this.viewers.clear(); this.pending.clear();
     if (this.server) { try { this.server.close(); } catch { /* ignore */ } this.server = null; }
     if (this.viewerSock) this.viewerSock.destroy();
     this.role = 'stopped';

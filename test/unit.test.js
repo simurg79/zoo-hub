@@ -8,7 +8,8 @@ const { HubModel } = require('../src/model');
 const { planNotifications } = require('../src/notify');
 const { DiskTasks } = require('../src/disk');
 const { buildTree, statusText } = require('../src/tree');
-const ALL = { attention: true, done: true, offline: true };
+const ALL = { attention: true, done: true };
+const plan = (trs, cfg = ALL, now) => planNotifications(trs, cfg, now).items;
 
 test('task: question -> needs answer, answered -> running, completion -> done with summary and cost', () => {
   const t = newTask('t1', 1000);
@@ -29,32 +30,106 @@ test('task: question -> needs answer, answered -> running, completion -> done wi
   assert.equal(t.state, State.Done);
 });
 
-test('hub model: online, task transitions, offline after silence, grace after a dropped connection', () => {
+// Pass both clock readings explicitly; sweeps are 1 s apart unless specified.
+function sweepTo(m, from, to, tunnelOk = true) {
+  let out = [];
+  for (let t = from; t <= to; t += 1000) out = out.concat(m.sweep(t, t, tunnelOk));
+  return out;
+}
+
+test('hub model: late at 3 own intervals, offline at 10, cleared by any message', () => {
   const m = new HubModel();
-  assert.deepEqual(m.hello('A', { machineLabel: 'devbox-b', host: 'HOST-1', beaconVersion: '0.1.0' }, 0), []);
-  let tr = m.sync('A', [{ windowId: 'w1', workspace: 'C:\\git\\pg', tasks: [{ taskId: 'x', state: 'running', stateSince: 0 }] }], 0, 10);
-  assert.equal(tr.length, 1); assert.equal(tr[0].initial, true);
-  tr = m.window('A', { windowId: 'w1', workspace: 'C:\\git\\pg', tasks: [{ taskId: 'x', state: 'needs_answer', stateSince: 20 }] }, 0, 20);
-  assert.equal(tr[0].from, 'running'); assert.equal(tr[0].task.state, 'needs_answer');
-  assert.equal(m.attentionCount(), 1);
-  assert.deepEqual(m.sweep(30000, 45000, 30000), []);
-  const off = m.sweep(70000, 45000, 30000);
-  assert.equal(off.length, 1); assert.equal(off[0].kind, 'offline');
-  assert.equal(m.heartbeat('A', 80000)[0].kind, 'online');
-  m.disconnected('A', 90000);
-  assert.deepEqual(m.sweep(100000, 45000, 30000), [], 'inside the grace period');
-  assert.equal(m.sweep(121000, 45000, 30000)[0].reason, 'connection closed');
+  m.hello('A', { machineLabel: 'devbox-b', heartbeatMs: 10000 }, 0);
+  m.hello('B', { machineLabel: 'desk-c', heartbeatMs: 20000 }, 0);
+  let tr = m.sync('A', [{ windowId: 'w1', workspace: 'C:\\git\\pg', tasks: [{ taskId: 'x', state: 'running', stateSince: 0 }] }], 0, 0);
+  assert.equal(tr[0].initial, true);
+  tr = m.window('A', { windowId: 'w1', workspace: 'C:\\git\\pg', tasks: [{ taskId: 'x', state: 'needs_answer', stateSince: 0 }] }, 0, 0);
+  assert.equal(tr[0].from, 'running');
+  m.lastSweep = null;
+  assert.deepEqual(sweepTo(m, 1000, 29000), []);
+  tr = sweepTo(m, 30000, 30000);
+  assert.deepEqual(tr.map((t) => [t.kind, t.machineId]), [['late', 'A']]);
+  assert.equal(m.toJSON().find((x) => x.machineId === 'A').online, true);
+  assert.deepEqual(m.heartbeat('A', 31000).map((t) => t.kind), ['online'], 'reconnect inside the window clears Late');
+  assert.deepEqual(sweepTo(m, 31000, 59000).map((t) => [t.kind, t.machineId]), []);
+  assert.deepEqual(sweepTo(m, 60000, 60000).map((t) => [t.kind, t.machineId]), [['late', 'B']]);
+  assert.deepEqual(sweepTo(m, 61000, 199000).filter((t) => t.machineId === 'B'), [], 'not offline before 10 intervals');
+  tr = sweepTo(m, 200000, 200000).filter((t) => t.machineId === 'B');
+  assert.deepEqual(tr.map((t) => t.kind), ['offline']);
+  assert.equal(m.toJSON().find((x) => x.machineId === 'B').status, 'offline');
+  assert.equal(m.heartbeat('B', 201000)[0].kind, 'online');
+  assert.equal(m.toJSON().find((x) => x.machineId === 'B').status, 'online');
 });
 
-test('notifications: question toast, no done toast on first sight, offline only after 60 s online, first-sync summary', () => {
+test('hub model: heartbeat interval is clamped to 5-300 s, 15 s when absent', () => {
+  const m = new HubModel();
+  m.hello('A', { heartbeatMs: 100 }, 0); m.hello('B', { heartbeatMs: 999999 }, 0); m.hello('C', {}, 0);
+  assert.deepEqual(m.toJSON().map((x) => x.heartbeatMs), [5000, 300000, 15000]);
+  const t = new HubModel({ minHeartbeatMs: 100 }); t.hello('A', { heartbeatMs: 200 }, 0);
+  assert.equal(t.toJSON()[0].heartbeatMs, 200);
+});
+
+test('hub model: tunnel outage, sleep and clock jump give one hub-disconnected state and freeze ages', () => {
+  for (const [name, run] of [
+    ['tunnel down', (m) => { for (let t = 1000; t <= 120000; t += 1000) m.sweep(t, t, false); return 120000; }],
+    ['sleep', (m) => { m.sweep(1000, 1000); m.sweep(120000, 120000); return 120000; }],
+    ['clock jump', (m) => { m.sweep(1000, 1000); m.sweep(121000, 2000); return 121000; }],
+  ]) {
+    const m = new HubModel();
+    m.hello('A', { heartbeatMs: 5000 }, 0);
+    m.lastSweep = null;
+    const end = run(m);
+    assert.equal(m.hubDisconnected, true, name);
+    assert.equal(m.toJSON()[0].status, 'online', `${name}: no per-machine change`);
+    const after = m.sweep(end + 1000, (m.lastSweep.mono) + 1000);
+    assert.deepEqual(after, [], `${name}: no transition right after recovery`);
+    assert.equal(m.hubDisconnected, false, name);
+  }
+});
+
+test('hub model: attention count keeps pending questions on offline machines', () => {
+  const m = new HubModel();
+  m.hello('A', { heartbeatMs: 5000 }, 0);
+  m.sync('A', [{ windowId: 'w1', tasks: [{ taskId: 'q', state: 'needs_answer', stateSince: 0 }] }], 0, 0);
+  m.lastSweep = null;
+  sweepTo(m, 1000, 50000);
+  assert.equal(m.toJSON()[0].online, false);
+  assert.equal(m.attentionCount(), 1);
+  const st = { tunnel: { state: 'hosting' }, machines: m.toJSON() };
+  assert.equal(statusText(st).attn, 1);
+  assert.match(buildTree(st, {})[0].item.description, /offline .*1 needs you/);
+});
+
+test('notifications: question alert, no done alert on first sight, machine status never notifies, first-sync summary', () => {
   const task = (state, extra = {}) => ({ taskId: 'x', title: 'Fix WAL', state, stateSince: 5, ...extra });
-  let p = planNotifications([{ kind: 'task', machineId: 'A', label: 'devbox-b', workspace: 'C:\\git\\pg', task: task('needs_answer', { detail: 'Which branch?' }), from: 'running', initial: false }], ALL);
+  let p = plan([{ kind: 'task', machineId: 'A', label: 'devbox-b', workspace: 'C:\\git\\pg', task: task('needs_answer', { detail: 'Which branch?' }), from: 'running', initial: false }]);
   assert.equal(p.length, 1); assert.match(p[0].text, /devbox-b · pg/); assert.match(p[0].text, /Which branch/);
-  assert.equal(planNotifications([{ kind: 'task', machineId: 'A', label: 'devbox-b', workspace: null, task: task('done'), from: null, initial: true }], ALL).length, 0);
-  assert.equal(planNotifications([{ kind: 'task', machineId: 'A', label: 'devbox-b', workspace: null, task: task('done'), from: 'running', initial: false }], ALL).length, 1);
-  assert.equal(planNotifications([{ kind: 'offline', machineId: 'A', label: 'devbox-b', at: 1, onlineForMs: 5000, reason: 'x' }], ALL).length, 0);
-  p = planNotifications([1, 2, 3].map((i) => ({ kind: 'task', machineId: 'A', label: 'desk-c', workspace: null, task: task('needs_approval', { taskId: `t${i}` }), from: null, initial: true })), ALL);
+  assert.equal(plan([{ kind: 'task', machineId: 'A', label: 'devbox-b', workspace: null, task: task('done'), from: null, initial: true }]).length, 0);
+  assert.equal(plan([{ kind: 'task', machineId: 'A', label: 'devbox-b', workspace: null, task: task('done'), from: 'running', initial: false }]).length, 1);
+  for (const cfg of [ALL, { attention: false, done: false }, { attention: true, done: true, offline: true }]) {
+    assert.equal(plan([{ kind: 'offline', machineId: 'A', label: 'devbox-b', reason: 'x' }, { kind: 'late', machineId: 'A', label: 'devbox-b' }], cfg).length, 0);
+  }
+  p = plan([1, 2, 3].map((i) => ({ kind: 'task', machineId: 'A', label: 'desk-c', workspace: null, task: task('needs_approval', { taskId: `t${i}` }), from: null, initial: true })));
   assert.equal(p.length, 1); assert.match(p[0].text, /3 tasks on desk-c need you/);
+});
+
+test('notifications: same label with and without WSL gives two summaries with distinct keys and texts', () => {
+  const now = 120000;
+  const trs = ['A', 'B'].flatMap((id) => [1, 2].map((i) => ({ kind: 'task', machineId: id, label: 'HOST-1', wslDistro: id === 'B' ? 'Ubuntu' : null, workspace: null, task: { taskId: `${id}${i}`, state: 'needs_answer', stateSince: 1 }, from: null, initial: true })));
+  const p = plan(trs, ALL, now);
+  assert.equal(p.length, 2);
+  assert.notEqual(p[0].key, p[1].key);
+  assert.deepEqual(p.map((n) => n.key).sort(), ['init:A:2:2', 'init:B:2:2']);
+  assert.deepEqual(p.map((n) => n.text).sort(), ['Zoo Hub: 2 tasks on HOST-1 WSL Ubuntu need you.', 'Zoo Hub: 2 tasks on HOST-1 need you.']);
+  const one = plan([{ ...trs[2], initial: false, wslDistro: '' }], ALL, now);
+  assert.match(one[0].text, /\(HOST-1 WSL\)/);
+});
+
+test('notifications: an ask with a future alertAfter is deferred and left out of the first-sync summary', () => {
+  const tr = (id, alertAfter, initial) => ({ kind: 'task', machineId: 'A', windowId: 'w', label: 'devbox-b', workspace: null, task: { taskId: id, state: 'needs_answer', stateSince: 1, alertAfter }, from: null, initial });
+  const r = planNotifications([tr('a', 5000, true), tr('b', null, true), tr('c', 500, false)], ALL, 1000);
+  assert.deepEqual(r.deferred.map((d) => d.taskId), ['a']);
+  assert.deepEqual(r.items.map((n) => n.key).sort(), ['c:needs_answer:1', 'init:A:1:0']);
 });
 
 test('saved task files: state from the last message, grouped by folder, live tasks excluded, changes picked up', async () => {
@@ -101,6 +176,17 @@ test('tree: attention first, subtasks nested, saved-file folders labelled, offli
   const s = statusText(state); assert.equal(s.attn, 1); assert.match(s.text, /bell-dot\) 1/); assert.match(s.text, /debug-disconnect\) 1/);
 });
 
+test('tree and status bar: an incompatible hub shows one warning item and a warning status', () => {
+  const state = { incompatible: 'the hub on this computer uses schema 1', machines: [] };
+  const roots = buildTree(state, {});
+  assert.equal(roots.length, 1);
+  assert.equal(roots[0].item.label, 'Incompatible hub version: the hub on this computer uses schema 1; update Zoo Hub in every window');
+  const s = statusText(state);
+  assert.equal(s.text, '$(warning) Zoo Hub');
+  assert.equal(s.tooltip, 'Zoo Hub: incompatible hub version (the hub on this computer uses schema 1)');
+  assert.equal(s.attn, 0);
+});
+
 const { savedState } = require('../src/state');
 test('saved files follow Roo records: completed, delegated, finishTask, newTask, answered asks, running commands, approval grace', () => {
   const now = 1000000000;
@@ -124,8 +210,9 @@ test('saved files follow Roo records: completed, delegated, finishTask, newTask,
   assert.equal(savedState([...m0, { ts: now - 700000, type: 'say', say: 'api_req_started', text: '{}' }], {}, now - 700000, now).state, 'unknown');
 });
 
-test('notifications: no done toast for subtasks', () => {
-  assert.equal(planNotifications([{ kind: 'task', machineId: 'A', label: 'devbox-b', workspace: null, task: { taskId: 's', parentTaskId: 'p', title: 'Gate', state: 'done', stateSince: 1 }, from: 'running', initial: false }], ALL).length, 0);
+test('notifications: no done alert for subtasks, by parent or by isSubtask alone', () => {
+  assert.equal(plan([{ kind: 'task', machineId: 'A', label: 'devbox-b', workspace: null, task: { taskId: 's', parentTaskId: 'p', title: 'Gate', state: 'done', stateSince: 1 }, from: 'running', initial: false }]).length, 0);
+  assert.equal(plan([{ kind: 'task', machineId: 'A', label: 'devbox-b', workspace: null, task: { taskId: 's', isSubtask: true, title: 'Gate', state: 'done', stateSince: 1 }, from: 'running', initial: false }]).length, 0);
 });
 
 test('saved task files: a status change written only to history_item.json is picked up', async () => {

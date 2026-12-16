@@ -4,28 +4,55 @@ const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs'); const os = require('os'); const path = require('path');
 const { EventEmitter } = require('events');
+const { randomUUID } = require('crypto');
 const vscode = require('vscode');
 
-test('activate(): beacon reports live Roo tasks and saved-file tasks; the hub tree and status bar show them', async () => {
+const isWindows = process.platform === 'win32';
+// A unique user name keeps activation off the real per-user pipe.
+const testUser = `zh-${randomUUID().slice(0, 12)}`;
+os.userInfo = () => ({ username: testUser });
+const toast = require('../src/toast');
+const toasts = [];
+toast.showToast = (text) => toasts.push(text);
+
+function setup(withRoo = true) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'zoohub-act-'));
   process.env.LOCALAPPDATA = path.join(tmp, 'local');
   process.env.ZOOHUB_NO_TUNNEL = '1';
   fs.mkdirSync(path.join(process.env.LOCALAPPDATA, 'ZooHub'), { recursive: true });
-  fs.writeFileSync(path.join(process.env.LOCALAPPDATA, 'ZooHub', 'hub.enabled'), 'test');
   vscode.__state.config['zooHub.hubPort'] = 47960 + Math.floor(Math.random() * 30);
+  vscode.__state.messages.length = 0;
   const api = new EventEmitter(); api.getCurrentTaskStack = () => [];
-  vscode.__state.extensions['RooVeterinaryInc.roo-cline'] = { isActive: true, exports: api, packageJSON: { version: '3.53.7' } };
+  if (withRoo) vscode.__state.extensions['RooVeterinaryInc.roo-cline'] = { isActive: true, exports: api, packageJSON: { version: '3.53.7' } };
+  else delete vscode.__state.extensions['RooVeterinaryInc.roo-cline'];
   const globalStorage = path.join(tmp, 'globalStorage');
+  const store = new Map();
+  const ctx = (extensionKind = vscode.ExtensionKind.UI) => ({
+    subscriptions: [], globalStorageUri: { fsPath: path.join(globalStorage, 'simurg79.zoo-hub') },
+    extension: { packageJSON: { version: '0.1.0' }, extensionKind },
+    globalState: { get: (k, d) => (store.has(k) ? store.get(k) : d), update: (k, v) => { store.set(k, v); return Promise.resolve(); } },
+  });
+  return { tmp, api, globalStorage, ctx };
+}
+
+test('activate(): beacon reports live Roo tasks and saved-file tasks; on Windows the hub tree and status bar show them', async () => {
+  const { api, globalStorage, ctx } = setup();
+  if (isWindows) fs.writeFileSync(path.join(process.env.LOCALAPPDATA, 'ZooHub', 'hub.enabled'), 'test');
   const tab = path.join(globalStorage, 'rooveterinaryinc.roo-cline', 'tasks', 'tab1');
   fs.mkdirSync(tab, { recursive: true });
   fs.writeFileSync(path.join(tab, 'ui_messages.json'), JSON.stringify([{ ts: Date.now() - 2000, type: 'say', say: 'text', text: 'Tab task: tune autovacuum' }, { ts: Date.now() - 1000, type: 'say', say: 'completion_result', text: 'Done' }]));
   fs.writeFileSync(path.join(tab, 'history_item.json'), JSON.stringify({ workspace: '/work/tabs' }));
-  const store = new Map();
-  const ctx = { subscriptions: [], globalStorageUri: { fsPath: path.join(globalStorage, 'simurg79.zoo-hub') }, extension: { packageJSON: { version: '0.1.0' } },
-    globalState: { get: (k, d) => (store.has(k) ? store.get(k) : d), update: (k, v) => { store.set(k, v); return Promise.resolve(); } } };
   const ext = require('../src/extension');
-  await ext.activate(ctx);
+  toasts.length = 0;
+  await ext.activate(ctx());
   try {
+    await until(() => fs.existsSync(path.join(process.env.LOCALAPPDATA, 'ZooHub', 'machine-id')), 2000, 'machine id');
+    assert.equal(fs.readFileSync(path.join(process.env.LOCALAPPDATA, 'ZooHub', 'machine-id'), 'utf8').length, 32);
+    if (!isWindows) {
+      assert.notEqual(vscode.__state.contexts['zooHub.hubEnabled'], true, 'the hub role starts only in local Windows windows');
+      await until(() => vscode.__state.commands.has('zooHub.status'), 2000, 'commands');
+      return;
+    }
     await until(() => vscode.__state.contexts['zooHub.hubEnabled'] === true, 2000, 'hub context set');
     api.emit('taskCreated', 'live1');
     api.emit('message', { taskId: 'live1', action: 'created', message: { ts: Date.now(), type: 'say', say: 'text', text: 'Investigate checkpoint stall' } });
@@ -37,12 +64,177 @@ test('activate(): beacon reports live Roo tasks and saved-file tasks; the hub tr
     const text = flat();
     assert.match(text, /Needs approval|approval/i, text);
     assert.match(text, /from saved task files/, text);
-    const sb = vscode.__state.statusItems[0];
+    const sb = vscode.__state.statusItems[vscode.__state.statusItems.length - 1];
     await until(() => /bell-dot\) 1/.test(sb.text), 3000, 'status bar attention count');
-    assert.equal(fs.readFileSync(path.join(process.env.LOCALAPPDATA, 'ZooHub', 'machine-id'), 'utf8').length, 32);
+    await until(() => toasts.length >= 1, 3000, 'host toast');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(toasts.length, 1, JSON.stringify(toasts));
     await vscode.commands.executeCommand('zooHub.status');
     assert.ok(vscode.__state.messages.some(([, t]) => /This machine: uplink/.test(t)), JSON.stringify(vscode.__state.messages));
+    assert.ok(vscode.__state.messages.some(([, text]) => /windows not seen yet are not listed/i.test(text)));
     api.emit('taskAskResponded', 'live1'); api.emit('taskActive', 'live1');
     await until(() => /check\) Roo/.test(sb.text), 3000, 'attention cleared after the answer');
   } finally { ext.deactivate(); }
+});
+
+test('activate(): a waiting auto-approvable ask gives one popup per hub window and one toast', {
+  skip: !isWindows && 'the hub runs only in Windows windows',
+}, async () => {
+  const { api, ctx } = setup();
+  fs.writeFileSync(path.join(process.env.LOCALAPPDATA, 'ZooHub', 'hub.enabled'), 'test');
+  api.getConfiguration = () => ({ autoApprovalEnabled: true, alwaysAllowFollowupQuestions: true, followupAutoApproveTimeoutMs: 300 });
+  const extensionPath = require.resolve('../src/extension');
+  const host = require(extensionPath);
+  delete require.cache[extensionPath];
+  const viewer = require(extensionPath);
+  toasts.length = 0;
+  try {
+    await host.activate(ctx());
+    const hostTree = vscode.__state.treeProviders['zooHub.tasks'];
+    await until(() => hostTree.getChildren().some((root) => root.item.label === os.hostname()), 5000, 'host sees its beacon');
+    const viewerApi = new EventEmitter();
+    viewerApi.getCurrentTaskStack = () => [];
+    vscode.__state.extensions['RooVeterinaryInc.roo-cline'].exports = viewerApi;
+    await viewer.activate(ctx());
+    const viewerTree = vscode.__state.treeProviders['zooHub.tasks'];
+    await until(() => viewerTree.getChildren().some((root) => root.item.label === os.hostname()), 5000, 'viewer receives host state');
+
+    const ask = (taskId, question) => {
+      api.emit('taskCreated', taskId);
+      api.emit('message', { taskId, message: { ts: Date.now(), type: 'ask', ask: 'followup', partial: false,
+        text: JSON.stringify({ question, suggest: [{ answer: 'main' }] }) } });
+    };
+    const popups = () => vscode.__state.messages.filter(([, text]) => /waiting branch|answered branch/.test(text));
+    const due = Date.now() + 300;
+    ask('waiting', 'Which waiting branch?');
+    ask('answered', 'Which answered branch?');
+    await until(() => hostTree.getChildren().some((root) => /2 need you/.test(root.item.description)), 2500, 'both asks reached the hub');
+    assert.deepEqual(popups(), []);
+    assert.deepEqual(toasts, []);
+    api.emit('taskAskResponded', 'answered');
+    await until(() => popups().length >= 2, 6500, 'both windows show the due alert');
+    assert.ok(Date.now() >= due, 'alert was not early');
+    assert.equal(popups().length, 2);
+    assert.ok(popups().every(([, text]) => /waiting branch/.test(text)));
+    assert.equal(toasts.length, 1);
+    assert.match(toasts[0], /waiting branch/);
+  } finally {
+    viewer.deactivate();
+    host.deactivate();
+    delete require.cache[extensionPath];
+  }
+});
+
+test('activate(): a viewer window shows the alert but never toasts', { skip: !isWindows && 'the hub runs only in Windows windows' }, async () => {
+  const { api, ctx } = setup();
+  fs.writeFileSync(path.join(process.env.LOCALAPPDATA, 'ZooHub', 'hub.enabled'), 'test');
+  const { HubRole } = require('../src/hub');
+  const host = new HubRole({ log: { info() {}, warn() {}, error() {} }, port: vscode.__state.config['zooHub.hubPort'], useTunnel: false, version: '0.1.0' });
+  host.start();
+  await until(() => host.role === 'host', 3000, 'external host');
+  const hostSeen = []; host.on('notify', (items) => hostSeen.push(...items));
+  const ext = require('../src/extension');
+  toasts.length = 0;
+  await ext.activate(ctx());
+  try {
+    await until(() => vscode.__state.contexts['zooHub.hubEnabled'] === true, 2000, 'hub context set');
+    await new Promise((r) => setTimeout(r, 1500));
+    api.emit('taskCreated', 'v1');
+    api.emit('message', { taskId: 'v1', action: 'created', message: { ts: Date.now(), type: 'say', say: 'text', text: 'Viewer case task' } });
+    api.emit('message', { taskId: 'v1', action: 'created', message: { ts: Date.now(), type: 'ask', ask: 'command', text: 'ls' } });
+    api.emit('taskInteractive', 'v1');
+    await until(() => vscode.__state.messages.some(([, t]) => /Viewer case task/.test(t)), 10000, 'viewer shows the alert');
+    assert.ok(hostSeen.some((n) => /Viewer case task/.test(n.text)), 'the alert came from the other window\'s hub');
+    assert.deepEqual(toasts, [], 'a viewer never toasts');
+    await vscode.commands.executeCommand('zooHub.status');
+    assert.ok(vscode.__state.messages.some(([, t]) => /Rejected peers and windows needing a reload: run this in the window that hosts the hub/.test(t)), JSON.stringify(vscode.__state.messages));
+  } finally { ext.deactivate(); host.stop(); }
+});
+
+test('activate(): a window without Roo still joins the machine link and reports no live tasks', async () => {
+  const { ctx } = setup(false);
+  const ext = require('../src/extension');
+  await ext.activate(ctx());
+  try {
+    await until(() => vscode.__state.commands.has('zooHub.status'), 2000, 'commands');
+    let ok = false;
+    for (let iter = 0; iter < 60 && !ok; iter++) {
+      vscode.__state.messages.length = 0;
+      await vscode.commands.executeCommand('zooHub.status');
+      ok = vscode.__state.messages.some(([, t]) => /This machine: uplink/.test(t));
+      if (!ok) await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(ok, JSON.stringify(vscode.__state.messages));
+    assert.ok(vscode.__state.messages.some(([, t]) => /Roo Code here: not found/.test(t)));
+  } finally { ext.deactivate(); }
+});
+
+test('activate(): configured label wins and a cleared label uses the hostname, not the tunnel name', async () => {
+  const { MachineLink } = require('../src/uplink');
+  const identities = [];
+  const start = MachineLink.prototype.start;
+  const ext = require('../src/extension');
+  MachineLink.prototype.start = function () { identities.push(this.identity); };
+  try {
+    for (const remote of [undefined, 'wsl']) {
+      for (const label of ['  My label  ', '']) {
+        const { ctx } = setup(false);
+        vscode.env.remoteName = remote;
+        vscode.__state.config['zooHub.machineLabel'] = label;
+        vscode.__state.config['zooHub.tunnelLabel'] = 'not-a-machine-name';
+        await ext.activate(ctx(remote ? vscode.ExtensionKind.Workspace : vscode.ExtensionKind.UI));
+        ext.deactivate();
+      }
+    }
+    assert.deepEqual(identities.map(({ machineLabel }) => machineLabel), ['My label', os.hostname(), 'My label', os.hostname()]);
+  } finally {
+    ext.deactivate();
+    MachineLink.prototype.start = start;
+    vscode.env.remoteName = undefined;
+    delete vscode.__state.config['zooHub.machineLabel'];
+    delete vscode.__state.config['zooHub.tunnelLabel'];
+  }
+});
+
+test('activate(): unsupported remote windows log, start nothing, and only Show log works', async () => {
+  for (const remote of ['ssh-remote', 'dev-container', 'tunnel', 'wsl']) {
+    const { ctx } = setup();
+    vscode.env.remoteName = remote;
+    const ext = require('../src/extension');
+    try {
+      await ext.activate(ctx(vscode.ExtensionKind.UI));
+      assert.equal(fs.existsSync(path.join(process.env.LOCALAPPDATA, 'ZooHub', 'machine-id')), false, `${remote}: nothing started`);
+      for (const id of ['zooHub.status', 'zooHub.enableHub', 'zooHub.signIn', 'zooHub.refresh']) {
+        vscode.__state.messages.length = 0;
+        await vscode.commands.executeCommand(id);
+        assert.match(vscode.__state.messages[0][1], /not supported/, `${remote} ${id}`);
+      }
+      if (remote === 'wsl') assert.match(vscode.__state.messages[0][1], /install Zoo Hub inside this WSL distribution/);
+      vscode.__state.messages.length = 0;
+      await vscode.commands.executeCommand('zooHub.showLog');
+      assert.equal(vscode.__state.messages.length, 0, 'Show log opens the log');
+      assert.equal(fs.existsSync(path.join(process.env.LOCALAPPDATA, 'ZooHub', 'hub.enabled')), false);
+    } finally { ext.deactivate(); vscode.env.remoteName = undefined; }
+  }
+});
+
+test('activate(): a WSL workspace-host window reports but refuses hub commands', async () => {
+  const { ctx } = setup();
+  vscode.env.remoteName = 'wsl';
+  process.env.WSL_DISTRO_NAME = 'Ubuntu';
+  const ext = require('../src/extension');
+  try {
+    await ext.activate(ctx(vscode.ExtensionKind.Workspace));
+    await until(() => fs.existsSync(path.join(process.env.LOCALAPPDATA, 'ZooHub', 'machine-id')), 2000, 'beacon started');
+    for (const id of ['zooHub.enableHub', 'zooHub.disableHub', 'zooHub.refresh']) {
+      vscode.__state.messages.length = 0;
+      await vscode.commands.executeCommand(id);
+      assert.equal(vscode.__state.messages[0][1], 'Zoo Hub: Run this from a Windows window on the hub computer.');
+    }
+    assert.equal(fs.existsSync(path.join(process.env.LOCALAPPDATA, 'ZooHub', 'hub.enabled')), false, 'no flag file written');
+    assert.notEqual(vscode.__state.contexts['zooHub.hubEnabled'], true);
+    vscode.__state.messages.length = 0;
+    await vscode.commands.executeCommand('zooHub.status');
+    assert.match(vscode.__state.messages[0][1], /This machine \(WSL Ubuntu\)/);
+  } finally { ext.deactivate(); vscode.env.remoteName = undefined; delete process.env.WSL_DISTRO_NAME; }
 });

@@ -3,7 +3,7 @@ const vscode = require('vscode');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { State, newTask, applyEvent, savedState, cleanTitle } = require('./state');
+const { State, newTask, applyEvent, savedState, cleanTitle, followupDelayMs, askDetail } = require('./state');
 
 const ROO_EXTENSION_ID = 'RooVeterinaryInc.roo-cline';
 const ROO_EVENTS = [
@@ -15,6 +15,8 @@ const KEEP_FINISHED_MS = 12 * 3600 * 1000;
 const MAX_TASKS = 40;
 const MAX_UI_FILE_BYTES = 20 * 1024 * 1024;
 const PUBLISH_DEBOUNCE_MS = 500;
+const ABORT_HOLD_MS = 2000;
+const ALERT_MARGIN_MS = 3000;
 
 /** Roo's task folders: %APPDATA%\Code\User\globalStorage\rooveterinaryinc.roo-cline\tasks (or Roo's custom storage path). */
 function rooTasksDir(context) {
@@ -27,10 +29,20 @@ function rooTasksDir(context) {
 
 /** Watches Roo Code's exported API in this window and keeps a small per-task state table. Emits 'changed'. */
 class RooWatcher extends EventEmitter {
-  constructor({ log, tasksDir }) {
+  constructor({ log, tasksDir, abortHoldMs = ABORT_HOLD_MS }) {
     super();
-    this.log = log; this.tasksDir = tasksDir;
+    this.log = log; this.tasksDir = tasksDir; this.abortHoldMs = abortHoldMs;
     this.tasks = new Map(); this.rooVersion = null; this.api = null; this.handlers = []; this.timer = null;
+    this.heldAborts = new Map();
+  }
+
+  /** Live Roo follow-up auto-approval settings, or null without an API. */
+  followupSettings() {
+    if (!this.api || typeof this.api.getConfiguration !== 'function') return null;
+    try {
+      const c = this.api.getConfiguration() || {};
+      return { autoApprovalEnabled: c.autoApprovalEnabled, alwaysAllowFollowupQuestions: c.alwaysAllowFollowupQuestions, followupAutoApproveTimeoutMs: c.followupAutoApproveTimeoutMs };
+    } catch { return null; }
   }
 
   /** inject = { api, version } is for tests. */
@@ -39,11 +51,11 @@ class RooWatcher extends EventEmitter {
     let version = inject && inject.version;
     if (!api) {
       const ext = vscode.extensions.getExtension(ROO_EXTENSION_ID);
-      if (!ext) { this.log.info('Roo Code is not installed in this window; beacon stays idle'); return false; }
+      if (!ext) { this.log.info('Roo Code is not installed in this window; this window reports no live tasks'); return false; }
       version = ext.packageJSON && ext.packageJSON.version;
       try { api = ext.isActive ? ext.exports : await ext.activate(); } catch (e) { this.log.warn(`Roo Code failed to activate: ${e.message}`); return false; }
     }
-    if (!api || typeof api.on !== 'function') { this.log.warn('Roo Code API not available; beacon stays idle'); return false; }
+    if (!api || typeof api.on !== 'function') { this.log.warn('Roo Code API not available; this window reports no live tasks'); return false; }
     this.api = api; this.rooVersion = version || null;
     for (const name of ROO_EVENTS) {
       const handler = (...args) => this.onEvent(name, args);
@@ -53,8 +65,9 @@ class RooWatcher extends EventEmitter {
     let stack = [];
     try { stack = (typeof api.getCurrentTaskStack === 'function' && api.getCurrentTaskStack()) || []; } catch { stack = []; }
     if (!Array.isArray(stack)) stack = [];
-    for (const id of stack.slice(-10)) await this.loadFromDisk(id, stack);
-    this.log.info(`Roo Code ${this.rooVersion || '?'} found; ${stack.length} task(s) open in this window`);
+    const openId = stack.length ? stack[stack.length - 1] : null;
+    if (typeof openId === 'string' && openId) await this.loadFromDisk(openId);
+    this.log.info(`Roo Code ${this.rooVersion || '?'} found; ${openId ? 'a task is' : 'no task'} open in this window`);
     this.changed();
     return true;
   }
@@ -81,19 +94,67 @@ class RooWatcher extends EventEmitter {
         taskId = args[0]; ev.mode = args[1];
       } else if (name === 'taskTokenUsageUpdated' || name === 'taskCompleted') {
         taskId = args[0]; ev.tokenUsage = args[1];
+        if (name === 'taskCompleted' && args[3] && args[3].isSubtask === true) ev.isSubtask = true;
       } else {
         taskId = args[0];
       }
       if (typeof taskId !== 'string' || !taskId) return;
+      if (name === 'taskCreated' || name === 'taskStarted') this.cancelAbort(taskId);
       const t = this.get(taskId);
       t.source = 'api';
-      const changed = applyEvent(t, ev);
+      if (name === 'taskAborted' && t.state !== State.Done) { this.holdAbort(taskId); return; }
+      let changed = applyEvent(t, ev);
+      if (name === 'message') changed = this.deferredAsk(t, ev.message) || changed;
+      if (t.state !== State.NeedsAnswer && t.alertAfter) { t.alertAfter = null; changed = true; }
       if (changed || name === 'taskSpawned' || name === 'taskDelegated') this.changed();
     } catch (e) { this.log.warn(`Roo event ${name} could not be handled: ${e.message}`); }
   }
 
-  /** Initial state for a task that was already open: read its saved messages (small files only). */
-  async loadFromDisk(taskId, stack) {
+  /** Auto-answerable follow-ups emit no taskInteractive: show the ask now, but wait out Roo's delay before alerting. */
+  deferredAsk(t, m, now = Date.now()) {
+    if (!m || m.type !== 'ask' || m.ask !== 'followup') return false;
+    const delay = followupDelayMs(this.followupSettings(), m);
+    if (delay === null) return false;
+    t.state = State.NeedsAnswer; t.stateSince = now; t.detail = askDetail(m);
+    t.alertAfter = now + delay + ALERT_MARGIN_MS;
+    return true;
+  }
+
+  holdAbort(taskId) {
+    if (this.heldAborts.has(taskId)) return;
+    this.heldAborts.set(taskId, setTimeout(() => {
+      this.heldAborts.delete(taskId);
+      this.decideAbort(taskId).catch((e) => this.log.warn(`deciding abort of ${taskId} failed: ${e.message}`));
+    }, this.abortHoldMs));
+  }
+
+  cancelAbort(taskId) {
+    const timer = this.heldAborts.get(taskId);
+    if (timer) { clearTimeout(timer); this.heldAborts.delete(taskId); }
+  }
+
+  /** Roo writes delegation after the parent's abort event; read its file to tell them apart. */
+  async decideAbort(taskId) {
+    let h = {};
+    if (this.tasksDir) {
+      try { h = JSON.parse(await fs.promises.readFile(path.join(this.tasksDir, taskId, 'history_item.json'), 'utf8')) || {}; } catch { h = {}; }
+    }
+    const t = this.tasks.get(taskId);
+    if (!t) return;
+    const child = typeof h.awaitingChildId === 'string' && h.awaitingChildId ? h.awaitingChildId : null;
+    let changed;
+    if (h.status === 'delegated' || child) {
+      changed = applyEvent(t, { name: 'taskDelegated' });
+      if (child) { const c = this.get(child); if (c.parentTaskId !== taskId) { c.parentTaskId = taskId; changed = true; } }
+    } else {
+      changed = applyEvent(t, { name: 'taskAborted' });
+    }
+    if (t.state !== State.NeedsAnswer) t.alertAfter = null;
+    if (changed) this.changed();
+  }
+
+  /** Seed the open task's state from saved messages (small files only). */
+  async loadFromDisk(taskId) {
     if (!this.tasksDir || this.tasks.has(taskId)) return;
     const dir = path.join(this.tasksDir, taskId);
     const t = newTask(taskId);
@@ -115,9 +176,6 @@ class RooWatcher extends EventEmitter {
     if (typeof h.mode === 'string') t.mode = h.mode;
     if (typeof h.totalCost === 'number') t.costUsd = h.totalCost;
     if (typeof h.parentTaskId === 'string' && h.parentTaskId) t.parentTaskId = h.parentTaskId;
-    const idx = stack.indexOf(taskId);
-    if (idx > 0 && !t.parentTaskId) t.parentTaskId = stack[idx - 1];
-    if (idx >= 0 && idx < stack.length - 1 && (t.state === State.Running || t.state === State.Unknown)) t.state = State.WaitingSubtask;
     if (!this.tasks.has(taskId)) this.tasks.set(taskId, t); // events may have arrived while reading
   }
 
@@ -141,11 +199,14 @@ class RooWatcher extends EventEmitter {
     return [...this.tasks.values()].sort((a, b) => b.lastActivityAt - a.lastActivityAt).slice(0, MAX_TASKS).map((t) => ({
       taskId: t.taskId, parentTaskId: t.parentTaskId, title: t.title, mode: t.mode, state: t.state, detail: t.detail,
       stateSince: t.stateSince, lastActivityAt: t.lastActivityAt, costUsd: t.costUsd, source: t.source,
+      isSubtask: t.isSubtask === true, alertAfter: t.alertAfter || null,
     }));
   }
 
   dispose() {
     clearTimeout(this.timer);
+    for (const timer of this.heldAborts.values()) clearTimeout(timer);
+    this.heldAborts.clear();
     if (this.api) {
       for (const [n, h] of this.handlers) {
         try { if (typeof this.api.off === 'function') this.api.off(n, h); else if (typeof this.api.removeListener === 'function') this.api.removeListener(n, h); } catch { /* ignore */ }

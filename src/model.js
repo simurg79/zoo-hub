@@ -3,6 +3,11 @@ const { ATTENTION } = require('./state');
 
 const MAX_TASKS_PER_WINDOW = 50;
 const MAX_WINDOWS_PER_MACHINE = 30;
+const DEFAULT_HEARTBEAT_MS = 15000;
+const MAX_HEARTBEAT_MS = 300000;
+const LATE_INTERVALS = 3;
+const OFFLINE_INTERVALS = 10;
+const SWEEP_GAP_MS = 5000;
 const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : null);
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
@@ -10,16 +15,21 @@ function normTask(t, offset, now) {
   const off = num(offset) || 0;
   const since = num(t.stateSince);
   const act = num(t.lastActivityAt);
+  const alertAfter = num(t.alertAfter);
   return {
     taskId: str(t.taskId, 80), parentTaskId: str(t.parentTaskId, 80), title: str(t.title, 160), mode: str(t.mode, 40),
     state: str(t.state, 30) || 'unknown', detail: str(t.detail, 400),
-    stateSince: since === null ? now : since + off, lastActivityAt: act === null ? now : act + off,
-    costUsd: num(t.costUsd), source: str(t.source, 10),
+    stateSince: since === null ? now : since + off, localSince: since, lastActivityAt: act === null ? now : act + off,
+    costUsd: num(t.costUsd), source: str(t.source, 10), isSubtask: t.isSubtask === true,
+    alertAfter: alertAfter === null ? null : alertAfter + off,
   };
 }
 function normWindow(w, offset, now) {
   const tasks = (Array.isArray(w.tasks) ? w.tasks : []).filter((t) => t && typeof t.taskId === 'string').slice(0, MAX_TASKS_PER_WINDOW);
-  return { windowId: str(w.windowId, 80), workspace: str(w.workspace, 300), rooVersion: str(w.rooVersion, 30), source: str(w.source, 10), updatedAt: now, tasks: tasks.map((t) => normTask(t, offset, now)) };
+  return {
+    windowId: str(w.windowId, 80), workspace: str(w.workspace, 300), rooVersion: str(w.rooVersion, 30), source: str(w.source, 10),
+    zooHubVersion: str(w.zooHubVersion, 30), updatedAt: now, tasks: tasks.map((t) => normTask(t, offset, now)),
+  };
 }
 function tasksOf(m) {
   const map = new Map();
@@ -31,43 +41,46 @@ function diff(m, before, after, firstSync) {
   for (const [key, { t, w }] of after) {
     const prev = before.get(key);
     if (!prev || prev.t.state !== t.state) {
-      out.push({ kind: 'task', machineId: m.machineId, label: m.label, workspace: w.workspace, task: t, from: prev ? prev.t.state : null, initial: !prev && firstSync });
+      out.push({ kind: 'task', machineId: m.machineId, label: m.label, wslDistro: m.wslDistro, windowId: w.windowId, workspace: w.workspace, task: t, from: prev ? prev.t.state : null, initial: !prev && firstSync });
     }
   }
   return out;
 }
 
-/** Hub-side state: machines → windows → tasks. Pure (no I/O); the hub feeds it messages and a clock. */
+/** Hub state (machines → windows → tasks) uses messages and clock readings; no I/O. */
 class HubModel {
-  constructor() { this.machines = new Map(); }
+  constructor(o = {}) {
+    this.machines = new Map();
+    this.minHeartbeatMs = o.minHeartbeatMs === undefined ? 5000 : o.minHeartbeatMs;
+    this.lastSweep = null; this.hubDisconnected = false;
+  }
   get(id) {
     let m = this.machines.get(id);
     if (!m) {
-      m = { machineId: id, label: null, host: null, beaconVersion: null, online: false, lastSeen: 0, onlineSince: 0, offlineSince: null, disconnectedAt: null, synced: false, windows: new Map() };
+      m = { machineId: id, label: null, host: null, beaconVersion: null, wslDistro: null, heartbeatMs: DEFAULT_HEARTBEAT_MS, status: 'offline', lastSeen: 0, offlineSince: null, synced: false, windows: new Map() };
       this.machines.set(id, m);
     }
     return m;
   }
-  markOnline(m, now) {
-    if (m.online) return [];
-    const wasOffline = m.offlineSince !== null;
-    m.online = true; m.onlineSince = now; m.offlineSince = null;
-    return wasOffline ? [{ kind: 'online', machineId: m.machineId, label: m.label }] : [];
+  seen(m, now) {
+    m.lastSeen = now;
+    if (m.status === 'online') return [];
+    const wasKnown = m.offlineSince !== null || m.status === 'late';
+    m.status = 'online'; m.offlineSince = null;
+    return wasKnown ? [{ kind: 'online', machineId: m.machineId, label: m.label }] : [];
   }
   hello(id, info, now) {
     const m = this.get(id);
     m.label = str(info.machineLabel, 80) || m.label || id.slice(0, 8);
     m.host = str(info.host, 80) || m.host;
     m.beaconVersion = str(info.beaconVersion, 20) || m.beaconVersion;
-    m.lastSeen = now; m.disconnectedAt = null; m.synced = false;
-    return this.markOnline(m, now);
+    m.wslDistro = typeof info.wslDistro === 'string' ? info.wslDistro.slice(0, 80) : null;
+    const hb = num(info.heartbeatMs);
+    m.heartbeatMs = hb === null ? DEFAULT_HEARTBEAT_MS : Math.min(MAX_HEARTBEAT_MS, Math.max(this.minHeartbeatMs, hb));
+    m.synced = false;
+    return this.seen(m, now);
   }
-  heartbeat(id, now) {
-    const m = this.get(id);
-    m.lastSeen = now; m.disconnectedAt = null;
-    return this.markOnline(m, now);
-  }
-  disconnected(id, now) { const m = this.machines.get(id); if (m) m.disconnectedAt = now; }
+  heartbeat(id, now) { return this.seen(this.get(id), now); }
   sync(id, windows, offset, now) {
     const m = this.get(id);
     const before = tasksOf(m);
@@ -75,49 +88,72 @@ class HubModel {
     for (const w of (Array.isArray(windows) ? windows : []).slice(0, MAX_WINDOWS_PER_MACHINE)) {
       if (w && typeof w.windowId === 'string') m.windows.set(w.windowId, normWindow(w, offset, now));
     }
-    m.lastSeen = now;
     const first = !m.synced;
     m.synced = true;
-    return [...this.markOnline(m, now), ...diff(m, before, tasksOf(m), first)];
+    return [...this.seen(m, now), ...diff(m, before, tasksOf(m), first)];
   }
   window(id, w, offset, now) {
     if (!w || typeof w.windowId !== 'string') return [];
     const m = this.get(id);
     const before = tasksOf(m);
-    if (!m.windows.has(w.windowId) && m.windows.size >= MAX_WINDOWS_PER_MACHINE) return [];
+    if (!m.windows.has(w.windowId) && m.windows.size >= MAX_WINDOWS_PER_MACHINE) return this.seen(m, now);
     m.windows.set(w.windowId, normWindow(w, offset, now));
-    m.lastSeen = now;
-    return diff(m, before, tasksOf(m), false);
+    return [...this.seen(m, now), ...diff(m, before, tasksOf(m), false)];
   }
   windowGone(id, windowId, now) {
     const m = this.machines.get(id);
-    if (m) { m.windows.delete(windowId); m.lastSeen = now; }
-    return [];
+    if (!m) return [];
+    m.windows.delete(windowId);
+    return this.seen(m, now);
   }
-  /** Mark machines offline: silent past timeoutMs, or connection closed for longer than graceMs. */
-  sweep(now, timeoutMs, graceMs) {
+  /** Sweep both clocks every second. If the tunnel is down, either sweep gap exceeds 5 s, or the clocks disagree by over 5 s,
+   * advance lastSeen to freeze ages, set hubDisconnected and emit no transitions.
+   * Otherwise use each machine's heartbeat interval: online, late at 3 intervals, offline at 10. */
+  sweep(wallNow, monoNow, tunnelOk = true) {
+    const prev = this.lastSweep;
+    this.lastSweep = { wall: wallNow, mono: monoNow };
+    let normal = tunnelOk;
+    const wallStep = prev ? wallNow - prev.wall : 0;
+    if (prev) {
+      const monoStep = monoNow - prev.mono;
+      if (wallStep > SWEEP_GAP_MS || monoStep > SWEEP_GAP_MS || Math.abs(wallStep - monoStep) > SWEEP_GAP_MS) normal = false;
+    }
+    if (!normal) {
+      for (const m of this.machines.values()) m.lastSeen += wallStep;
+      this.hubDisconnected = true;
+      return [];
+    }
+    this.hubDisconnected = false;
     const out = [];
     for (const m of this.machines.values()) {
-      if (!m.online) continue;
-      const silent = now - m.lastSeen > timeoutMs;
-      const dropped = m.disconnectedAt !== null && now - m.disconnectedAt > graceMs;
-      if (silent || dropped) {
-        m.online = false; m.offlineSince = now;
-        out.push({ kind: 'offline', machineId: m.machineId, label: m.label, at: now, onlineForMs: now - m.onlineSince, reason: dropped ? 'connection closed' : `no heartbeat for ${Math.round((now - m.lastSeen) / 1000)} s` });
+      if (m.status === 'offline') continue;
+      const age = wallNow - m.lastSeen;
+      if (age >= OFFLINE_INTERVALS * m.heartbeatMs) {
+        m.status = 'offline'; m.offlineSince = wallNow;
+        out.push({ kind: 'offline', machineId: m.machineId, label: m.label, reason: `no message for ${Math.round(age / 1000)} s` });
+      } else if (age >= LATE_INTERVALS * m.heartbeatMs && m.status === 'online') {
+        m.status = 'late';
+        out.push({ kind: 'late', machineId: m.machineId, label: m.label });
       }
     }
     return out;
   }
+  findTask(machineId, windowId, taskId) {
+    const m = this.machines.get(machineId);
+    const w = m && m.windows.get(windowId);
+    return (w && w.tasks.find((t) => t.taskId === taskId)) || null;
+  }
   forget(id) { return this.machines.delete(id); }
   attentionCount() {
     let n = 0;
-    for (const m of this.machines.values()) if (m.online) for (const w of m.windows.values()) n += w.tasks.filter((t) => ATTENTION.has(t.state)).length;
+    for (const m of this.machines.values()) for (const w of m.windows.values()) n += w.tasks.filter((t) => ATTENTION.has(t.state)).length;
     return n;
   }
   toJSON() {
     return [...this.machines.values()].map((m) => ({
-      machineId: m.machineId, label: m.label, host: m.host, beaconVersion: m.beaconVersion,
-      online: m.online, lastSeen: m.lastSeen, offlineSince: m.offlineSince, windows: [...m.windows.values()],
+      machineId: m.machineId, label: m.label, host: m.host, beaconVersion: m.beaconVersion, wslDistro: m.wslDistro,
+      heartbeatMs: m.heartbeatMs, status: m.status, online: m.status !== 'offline', lastSeen: m.lastSeen,
+      offlineSince: m.offlineSince, windows: [...m.windows.values()],
     }));
   }
 }
