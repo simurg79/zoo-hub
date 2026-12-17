@@ -208,6 +208,61 @@ test('stale window: no task transitions, no first-sync summary, left out of ever
   assert.equal(windowNode.children[0].item.iconPath.color.id, 'disabledForeground');
 });
 
+test('Roo watcher disposed during disk load does not finish starting', async (context) => {
+  const api = Object.assign(new EventEmitter(), { getCurrentTaskStack: () => ['saved'] });
+  const watcher = new RooWatcher({ log: quiet });
+  context.after(() => watcher.dispose());
+  let finishLoad;
+  const pendingLoad = new Promise((resolve) => { finishLoad = resolve; });
+  let loadingTaskId;
+  watcher.loadFromDisk = (taskId) => { loadingTaskId = taskId; return pendingLoad; };
+  let changedCount = 0;
+  watcher.on('changed', () => { changedCount += 1; });
+
+  const starting = watcher.start({ api, version: '3.53.0' });
+  assert.strictEqual(loadingTaskId, 'saved');
+  watcher.dispose();
+  finishLoad();
+
+  assert.strictEqual(await starting, false);
+  assert.deepStrictEqual(api.eventNames(), []);
+  assert.strictEqual(watcher.inactiveTimer, null);
+  assert.strictEqual(watcher.timer, null, 'no changed event was scheduled');
+  assert.strictEqual(changedCount, 0);
+});
+
+test('Roo watcher disposed before start registers no handlers or interval', async (context) => {
+  const api = new EventEmitter();
+  const watcher = new RooWatcher({ log: quiet });
+  context.after(() => watcher.dispose());
+
+  watcher.dispose();
+
+  assert.strictEqual(await watcher.start({ api, version: '3.53.0' }), false);
+  assert.deepStrictEqual(api.eventNames(), []);
+  assert.strictEqual(watcher.inactiveTimer, null);
+});
+
+test('Roo watcher disposed during activation registers no handlers or interval', async (context) => {
+  const api = new EventEmitter();
+  const watcher = new RooWatcher({ log: quiet });
+  const { extensions } = require('vscode');
+  let finishActivation;
+  const pendingActivation = new Promise((resolve) => { finishActivation = resolve; });
+  const activate = context.mock.fn(() => pendingActivation);
+  context.mock.method(extensions, 'getExtension', () => ({ isActive: false, activate }));
+  context.after(() => watcher.dispose());
+
+  const starting = watcher.start();
+  assert.equal(activate.mock.callCount(), 1);
+  watcher.dispose();
+  finishActivation(api);
+
+  assert.strictEqual(await starting, false);
+  assert.deepStrictEqual(api.eventNames(), []);
+  assert.strictEqual(watcher.inactiveTimer, null);
+});
+
 test('inactivity: ten-minute boundary, no alert, and Roo events clear and publish the hint', async () => {
   const dir = tmp('zoohub-inactive-');
   const api = Object.assign(new EventEmitter(), { getCurrentTaskStack: () => ['saved'] });

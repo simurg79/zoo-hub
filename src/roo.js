@@ -36,7 +36,7 @@ class RooWatcher extends EventEmitter {
     this.log = log; this.tasksDir = tasksDir; this.abortHoldMs = abortHoldMs;
     this.inactiveAfterMs = inactiveAfterMs; this.inactiveCheckMs = inactiveCheckMs; this.inactiveTimer = null;
     this.tasks = new Map(); this.rooVersion = null; this.api = null; this.handlers = []; this.timer = null;
-    this.heldAborts = new Map();
+    this.heldAborts = new Map(); this.disposed = false;
   }
 
   /** Inactivity is display-only, not a task state. */
@@ -68,6 +68,7 @@ class RooWatcher extends EventEmitter {
       version = ext.packageJSON && ext.packageJSON.version;
       try { api = ext.isActive ? ext.exports : await ext.activate(); } catch (e) { this.log.warn(`Roo Code failed to activate: ${e.message}`); return false; }
     }
+    if (this.disposed) return false;
     if (!api || typeof api.on !== 'function') { this.log.warn('Roo Code API not available; this window reports no live tasks'); return false; }
     this.api = api; this.rooVersion = version || null;
     for (const name of ROO_EVENTS) {
@@ -80,6 +81,8 @@ class RooWatcher extends EventEmitter {
     if (!Array.isArray(stack)) stack = [];
     const openId = stack.length ? stack[stack.length - 1] : null;
     if (typeof openId === 'string' && openId) await this.loadFromDisk(openId);
+    // dispose() may have run during the await; it already removed the handlers.
+    if (this.disposed) return false;
     this.log.info(`Roo Code ${this.rooVersion || '?'} found; ${openId ? 'a task is' : 'no task'} open in this window`);
     this.inactiveTimer = setInterval(() => this.checkInactive(), this.inactiveCheckMs);
     this.changed();
@@ -232,6 +235,7 @@ class RooWatcher extends EventEmitter {
   }
 
   dispose() {
+    this.disposed = true;
     clearTimeout(this.timer); clearInterval(this.inactiveTimer);
     for (const timer of this.heldAborts.values()) clearTimeout(timer);
     this.heldAborts.clear();
