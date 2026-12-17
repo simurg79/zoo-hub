@@ -14,7 +14,7 @@ function infoNode(text, iconId, id) {
   return { kind: 'info', item, children: [] };
 }
 function labelOf(m, aliases) { return (aliases && aliases[m.machineId]) || m.label || m.host || String(m.machineId).slice(0, 8); }
-function attentionOf(m) { let n = 0; for (const w of m.windows) n += w.tasks.filter((t) => ATTENTION.has(t.state)).length; return n; }
+function attentionOf(m) { let n = 0; for (const w of m.windows) if (!w.stale) n += w.tasks.filter((t) => ATTENTION.has(t.state)).length; return n; }
 const needs = (n) => `${n} need${n === 1 ? 's' : ''} you`;
 
 function buildTree(state, aliases, now = Date.now()) {
@@ -58,12 +58,12 @@ function machineNode(m, aliases, now) {
 
 function windowNode(m, w, now) {
   const item = new vscode.TreeItem(baseName(w.workspace) || '(no folder)', vscode.TreeItemCollapsibleState.Expanded);
-  const attn = w.tasks.filter((t) => ATTENTION.has(t.state)).length;
+  const attn = w.stale ? 0 : w.tasks.filter((t) => ATTENTION.has(t.state)).length;
   const fromDisk = w.source === 'disk';
-  item.description = `${w.tasks.length} task${w.tasks.length === 1 ? '' : 's'}${attn ? ` · ${needs(attn)}` : ''}${fromDisk ? ' · from saved task files' : ''}`;
-  item.iconPath = icon(fromDisk ? 'history' : 'window');
+  item.description = w.stale ? 'stale' : `${w.tasks.length} task${w.tasks.length === 1 ? '' : 's'}${attn ? ` · ${needs(attn)}` : ''}${fromDisk ? ' · from saved task files' : ''}`;
+  item.iconPath = w.stale ? icon('warning', 'charts.orange') : icon(fromDisk ? 'history' : 'window');
   item.id = `w:${m.machineId}:${w.windowId}`;
-  item.tooltip = `${w.workspace || 'No folder'}${fromDisk ? '\n\nRead from Roo\'s saved task files: Roo editor tabs, or windows where Zoo Hub is not running yet. The state is inferred from the last saved message.' : ''}`;
+  item.tooltip = `${w.workspace || 'No folder'}${w.stale ? '\n\nWindow not responding: tasks show their last known state.' : ''}${fromDisk ? '\n\nRead from Roo\'s saved task files: Roo editor tabs, or windows where Zoo Hub is not running yet. The state is inferred from the last saved message.' : ''}`;
   const ids = new Set(w.tasks.map((t) => t.taskId));
   const kids = new Map();
   const roots = [];
@@ -86,12 +86,15 @@ function taskNode(m, w, t, kids, order, seen, now) {
   const sub = (kids.get(t.taskId) || []).filter((c) => !seen.has(c.taskId)).sort(order);
   const childNodes = sub.map((c) => taskNode(m, w, c, kids, order, seen, now));
   const item = new vscode.TreeItem(t.title || `Task ${t.taskId.slice(0, 8)}`, childNodes.length ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
-  item.description = `${STATE_TEXT[t.state] || t.state} · ${fmtAge(now - t.stateSince)}`;
+  const inactive = t.inactive && !w.stale;
+  item.description = `${STATE_TEXT[t.state] || t.state} · ${fmtAge(now - t.stateSince)}${inactive ? ` · no Roo events for ${fmtAge(now - t.lastActivityAt)}` : ''}`;
   const ic = STATE_ICON[t.state] || STATE_ICON.unknown;
-  item.iconPath = icon(ic.id, m.online ? ic.color : 'disabledForeground');
+  item.iconPath = icon(ic.id, m.online && !w.stale ? ic.color : 'disabledForeground');
   item.id = `t:${m.machineId}:${w.windowId}:${t.taskId}`;
   const tip = new vscode.MarkdownString();
-  tip.appendMarkdown(`**${STATE_TEXT[t.state] || t.state}** for ${fmtAge(now - t.stateSince)}${m.online ? '' : ' (machine offline: last known state)'}\n\n`);
+  const note = !m.online ? ' (machine offline: last known state)' : w.stale ? ' (window not responding: last known state)' : '';
+  tip.appendMarkdown(`**${STATE_TEXT[t.state] || t.state}** for ${fmtAge(now - t.stateSince)}${note}\n\n`);
+  if (inactive) tip.appendMarkdown('No Roo events recently; the task may be waiting on a slow model or tool, or Roo may have stopped reporting.\n\n');
   if (t.detail) tip.appendCodeblock(t.detail, 'text');
   const machine = machineName({ label: m.label || m.host || '?', wslDistro: m.wslDistro });
   tip.appendMarkdown(`\n${t.title ? `Task: ${t.title}  \n` : ''}Machine: ${machine}  \nFolder: ${w.workspace || '—'}${t.mode ? `  \nMode: ${t.mode}` : ''}${typeof t.costUsd === 'number' ? `  \nCost so far: $${t.costUsd.toFixed(2)}` : ''}  \nTask id: \`${t.taskId}\``);

@@ -21,14 +21,14 @@ function normTask(t, offset, now) {
     state: str(t.state, 30) || 'unknown', detail: str(t.detail, 400),
     stateSince: since === null ? now : since + off, localSince: since, lastActivityAt: act === null ? now : act + off,
     costUsd: num(t.costUsd), source: str(t.source, 10), isSubtask: t.isSubtask === true,
-    alertAfter: alertAfter === null ? null : alertAfter + off,
+    alertAfter: alertAfter === null ? null : alertAfter + off, inactive: t.inactive === true,
   };
 }
 function normWindow(w, offset, now) {
   const tasks = (Array.isArray(w.tasks) ? w.tasks : []).filter((t) => t && typeof t.taskId === 'string').slice(0, MAX_TASKS_PER_WINDOW);
   return {
     windowId: str(w.windowId, 80), workspace: str(w.workspace, 300), rooVersion: str(w.rooVersion, 30), source: str(w.source, 10),
-    zooHubVersion: str(w.zooHubVersion, 30), updatedAt: now, tasks: tasks.map((t) => normTask(t, offset, now)),
+    zooHubVersion: str(w.zooHubVersion, 30), stale: w.stale === true, updatedAt: now, tasks: tasks.map((t) => normTask(t, offset, now)),
   };
 }
 function tasksOf(m) {
@@ -39,6 +39,7 @@ function tasksOf(m) {
 function diff(m, before, after, firstSync) {
   const out = [];
   for (const [key, { t, w }] of after) {
+    if (w.stale) continue; // Last known reports aren't current.
     const prev = before.get(key);
     if (!prev || prev.t.state !== t.state) {
       out.push({ kind: 'task', machineId: m.machineId, label: m.label, wslDistro: m.wslDistro, windowId: w.windowId, workspace: w.workspace, task: t, from: prev ? prev.t.state : null, initial: !prev && firstSync });
@@ -138,15 +139,18 @@ class HubModel {
     }
     return out;
   }
-  findTask(machineId, windowId, taskId) {
+  findWindow(machineId, windowId) {
     const m = this.machines.get(machineId);
-    const w = m && m.windows.get(windowId);
+    return (m && m.windows.get(windowId)) || null;
+  }
+  findTask(machineId, windowId, taskId) {
+    const w = this.findWindow(machineId, windowId);
     return (w && w.tasks.find((t) => t.taskId === taskId)) || null;
   }
   forget(id) { return this.machines.delete(id); }
   attentionCount() {
     let n = 0;
-    for (const m of this.machines.values()) for (const w of m.windows.values()) n += w.tasks.filter((t) => ATTENTION.has(t.state)).length;
+    for (const m of this.machines.values()) for (const w of m.windows.values()) if (!w.stale) n += w.tasks.filter((t) => ATTENTION.has(t.state)).length;
     return n;
   }
   toJSON() {

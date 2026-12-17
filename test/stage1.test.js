@@ -548,7 +548,7 @@ test('windows needing reload: observed older windows listed, unseen ones never s
     await until(() => hub.role === 'host', 3000, 'host');
     hub.model.hello('A', {}, 1);
     hub.model.sync('A', [{ windowId: 'old', workspace: '/a', zooHubVersion: '0.1.9', tasks: [] }, { windowId: 'new', workspace: '/b', zooHubVersion: '0.2.0', tasks: [] }, { windowId: 'disk:1', source: 'disk', tasks: [] }], 0, 1);
-    assert.deepEqual(hub.staleWindows(), [{ machine: 'A', workspace: '/a', version: '0.1.9' }]);
+    assert.deepEqual(hub.outdatedWindows(), [{ machine: 'A', workspace: '/a', version: '0.1.9' }]);
   } finally { hub.stop(); }
 });
 

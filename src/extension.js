@@ -174,9 +174,9 @@ async function activate(context) {
       lines.push(`Hub on this computer: ${s.role}, tunnel ${s.tunnel.state}${s.tunnel.error ? ` (${s.tunnel.error})` : ''}${s.incompatible ? ` (incompatible: ${s.incompatible})` : ''}`);
       if (s.rejected && s.rejected.length) lines.push(`Rejected (protocol schema differs from ${SCHEMA}): ${s.rejected.map((p) => `${p.name} schema ${p.schema === undefined ? '?' : p.schema}, Zoo Hub ${p.version || '?'}`).join('; ')}`);
       if (s.role === 'viewer') lines.push('Rejected peers and windows needing a reload: run this in the window that hosts the hub');
-      if (s.staleWindows) {
-        lines.push(s.staleWindows.length
-          ? `Windows needing a reload (not on Zoo Hub ${version}): ${s.staleWindows.map((w) => `${w.machine} · ${w.workspace || '(no folder)'} (${w.version})`).join('; ')}. Windows not seen yet are not listed`
+      if (s.outdatedWindows) {
+        lines.push(s.outdatedWindows.length
+          ? `Windows needing a reload (not on Zoo Hub ${version}): ${s.outdatedWindows.map((w) => `${w.machine} · ${w.workspace || '(no folder)'} (${w.version})`).join('; ')}. Windows not seen yet are not listed`
           : `No observed window runs another Zoo Hub version; windows not seen yet are not listed`);
       }
     }
