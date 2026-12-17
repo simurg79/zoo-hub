@@ -6,6 +6,7 @@ const fs = require('fs'); const os = require('os'); const path = require('path')
 const { EventEmitter } = require('events');
 const { RooWatcher } = require('../src/roo');
 const { HubRole } = require('../src/hub');
+const { HubModel } = require('../src/model');
 const { HubLink } = require('../src/uplink');
 const { DiskTasks } = require('../src/disk');
 const { windowRole } = require('../src/role');
@@ -73,15 +74,75 @@ test('delegation: a child that starts after the parent\'s delegation write is st
   } finally { w.dispose(); }
 });
 
-test('initial load reads only the open task and infers nothing from stack position', async () => {
+for (const reopen of ['reopen', 'reopen and re-abort']) {
+  test(`delegation: ${reopen} during the abort read keeps the task running`, { timeout: 2000 }, async () => {
+    const dir = tmp('zoohub-abort-read-');
+    const { api, w } = await watcher(dir, {}, 0);
+    const readFile = fs.promises.readFile;
+    const historyPath = path.join(dir, 'parent', 'history_item.json');
+    let releaseRead;
+    const heldRead = new Promise((resolve) => { releaseRead = resolve; });
+    let readStarted;
+    const reading = new Promise((resolve) => { readStarted = resolve; });
+    const decideAbort = w.decideAbort.bind(w);
+    let decision;
+    w.decideAbort = (...args) => { decision = decideAbort(...args); return decision; };
+    fs.promises.readFile = (file, ...args) => {
+      if (file !== historyPath) return readFile(file, ...args);
+      readStarted();
+      return heldRead;
+    };
+    try {
+      api.emit('taskStarted', 'parent');
+      api.emit('taskAborted', 'parent');
+      await reading;
+      const firstDecision = decision;
+      api.emit('taskStarted', 'parent');
+      if (reopen === 'reopen and re-abort') api.emit('taskAborted', 'parent');
+      const nextHold = w.heldAborts.get('parent');
+      releaseRead(JSON.stringify({ status: 'active' }));
+      await firstDecision;
+      assert.strictEqual(w.snapshot()[0].state, 'running', 'the old read cannot abort the reopened task');
+      assert.strictEqual(w.heldAborts.size, reopen === 'reopen' ? 0 : 1);
+      assert.strictEqual(w.heldAborts.get('parent'), nextHold, 'the old read cannot consume a new hold');
+    } finally {
+      w.dispose();
+      fs.promises.readFile = readFile;
+      releaseRead('{}');
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('initial load reads only the open task and defers only eligible follow-ups', async () => {
   const dir = tmp('zoohub-stack-');
-  writeTask(dir, 'old', [{ ts: Date.now(), type: 'say', say: 'text', text: 'Old parent' }], {});
-  writeTask(dir, 'open', [{ ts: Date.now(), type: 'say', say: 'text', text: 'Open task' }], {});
-  const { w } = await watcher(dir, { getCurrentTaskStack: () => ['old', 'open'] });
+  const delay = 90000;
+  const options = {
+    getCurrentTaskStack: () => ['old', 'open'],
+    getConfiguration: () => ({ autoApprovalEnabled: true, alwaysAllowFollowupQuestions: true,
+      followupAutoApproveTimeoutMs: delay }),
+  };
   try {
-    assert.deepEqual([...w.tasks.keys()], ['open']);
-    assert.equal(w.tasks.get('open').parentTaskId, null);
-  } finally { w.dispose(); }
+    writeTask(dir, 'old', [{ ts: Date.now(), type: 'say', say: 'text', text: 'Old parent' }], {});
+    for (const [suggestions, expected] of [[[{ answer: 'main' }], 'needs_answer'], [[], 'running']]) {
+      const before = Date.now();
+      writeTask(dir, 'open', [followup(before - 1000, suggestions)], {});
+      const { w } = await watcher(dir, options);
+      try {
+        const tasks = w.snapshot();
+        assert.deepStrictEqual(tasks.map(({ taskId }) => taskId), ['open']);
+        const [open] = tasks;
+        assert.strictEqual(open.parentTaskId, null);
+        assert.strictEqual(open.state, expected, 'only an eligible saved ask bypasses the grace period');
+        if (suggestions.length) {
+          assert.ok(open.alertAfter >= before + delay + 3000 && open.alertAfter <= Date.now() + delay + 3000,
+            'an eligible saved ask gets the configured delay and margin from first view');
+        } else {
+          assert.strictEqual(open.alertAfter, null);
+        }
+      } finally { w.dispose(); }
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('live follow-up Roo may auto-answer: needs answer at once, alertAfter = ask time + delay + 3 s', async () => {
@@ -153,7 +214,6 @@ test('saved follow-up delivery uses scanner deadlines and drops an answer receiv
       alwaysAllowFollowupQuestions: true, followupAutoApproveTimeoutMs: 120000 }, 120000]]) {
       const disk = new DiskTasks({ dir, log: quiet, defaultFollowupDelayMs: 200, followupSettings: () => settings });
       const host = new HubRole({ log: quiet, useTunnel: false });
-      const { HubModel } = require('../src/model');
       host.model = new HubModel();
       const notices = [];
       host.on('notify', (items) => notices.push(...items));
@@ -240,6 +300,54 @@ test('window role: every platform, remote and extension-kind case', () => {
   assert.match(r('win32', 'wsl', UI).unsupported, /install Zoo Hub inside this WSL distribution/);
   assert.deepEqual(r('linux', 'wsl', WS), { participate: true, hub: false, wsl: true, unsupported: null });
   assert.match(r('linux', 'ssh-remote', WS).unsupported, /not supported/);
+});
+
+function deferredAlertFixture() {
+  let attention = true;
+  const hub = new HubRole({ log: quiet, useTunnel: false, notifyConfig: () => ({ attention }) });
+  hub.model = new HubModel();
+  const seen = [];
+  hub.on('notify', (items) => seen.push(...items));
+  const now = Date.now();
+  const due = now + 60000;
+  const report = (state, stateSince, alertAfter, detail, offset = 0) => {
+    const window = { windowId: 'w', tasks: [{ taskId: 'q', title: 'q', state, stateSince, alertAfter, detail }] };
+    hub.onTransitions(hub.model.window('A', window, offset, now));
+  };
+  hub.model.hello('A', {}, now);
+  report('needs_answer', now, due, 'Old question');
+  assert.strictEqual(hub.pending.size, 1);
+  assert.deepStrictEqual(seen, []);
+  return { hub, seen, now, due, report, setAttention: (enabled) => { attention = enabled; } };
+}
+
+for (const [scenario, answered, offset] of [
+  ['a replacement ask', false, 0],
+  ['a replacement ask with the same converted timestamp', false, -500],
+  ['an answered ask followed by another ask before the sweep', true, 0],
+]) {
+  test(`alerts: drop the old deferred alert for ${scenario}`, () => {
+    const { hub, seen, now, due, report } = deferredAlertFixture();
+    if (answered) report('running', now + 200, null, null);
+    const newDue = due + 10000;
+    report('needs_answer', now + 500, newDue, 'New question', offset);
+    hub.releaseDue(due);
+    assert.deepStrictEqual(seen, []);
+    hub.releaseDue(newDue + offset);
+    assert.strictEqual(seen.length, answered ? 1 : 0, 'only an observed new attention transition can alert');
+    if (answered) assert.match(seen[0].text, /New question/);
+    assert.strictEqual(hub.pending.size, 0);
+  });
+}
+
+test('alerts: recheck the attention setting when a deferred alert becomes due', () => {
+  for (const enabled of [false, true]) {
+    const { hub, seen, due, setAttention } = deferredAlertFixture();
+    setAttention(enabled);
+    hub.releaseDue(due);
+    assert.strictEqual(seen.length, enabled ? 1 : 0, `attention at release: ${enabled}`);
+    assert.strictEqual(hub.pending.size, 0);
+  }
 });
 
 function rawHub(p, onHello) {

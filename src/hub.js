@@ -76,13 +76,14 @@ class HubRole extends EventEmitter {
     this.deliver(items);
   }
 
-  /** Release alerts at the current task's due time if its state still matches.
-   * Use window-local stateSince: offset changes shift the converted value. */
+  /** Release alerts at the due time only while the same ask is pending; a changed stateSince means it was replaced.
+   * Compare window-local stateSince: clock-offset changes shift the converted value. */
   releaseDue(now) {
     const due = [];
+    const attention = this.notifyConfig().attention;
     for (const [key, d] of this.pending) {
       const t = this.model.findTask(d.machineId, d.windowId, d.taskId);
-      if (!t || t.state !== d.state || t.localSince !== d.localSince) { this.pending.delete(key); continue; }
+      if (!attention || !t || t.state !== d.state || t.localSince !== d.localSince) { this.pending.delete(key); continue; }
       if (typeof t.alertAfter === 'number' && t.alertAfter > now) continue;
       this.pending.delete(key);
       due.push({ level: d.level, text: d.text, key: d.key });
