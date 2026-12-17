@@ -76,12 +76,15 @@ class HubRole extends EventEmitter {
     this.deliver(items);
   }
 
-  /** Release alerts at the due time only while the same ask is pending; a changed stateSince means it was replaced.
-   * Compare window-local stateSince: clock-offset changes shift the converted value. */
+  /** Only the same pending ask can alert when due; a changed stateSince means a new ask.
+   * Compare window-local stateSince because clock offsets can change.
+   * Hold stale-window alerts so a false stale mark loses none. */
   releaseDue(now) {
     const due = [];
     const attention = this.notifyConfig().attention;
     for (const [key, d] of this.pending) {
+      const w = this.model.findWindow(d.machineId, d.windowId);
+      if (w && w.stale) continue;
       const t = this.model.findTask(d.machineId, d.windowId, d.taskId);
       if (!attention || !t || t.state !== d.state || t.localSince !== d.localSince) { this.pending.delete(key); continue; }
       if (typeof t.alertAfter === 'number' && t.alertAfter > now) continue;
@@ -265,7 +268,7 @@ class HubRole extends EventEmitter {
   }
 
   /** Observed windows with a different Zoo Hub version; unseen windows are unknown. */
-  staleWindows() {
+  outdatedWindows() {
     if (!this.model) return [];
     const out = [];
     for (const m of this.model.toJSON()) {
@@ -282,7 +285,7 @@ class HubRole extends EventEmitter {
     if (this.model) {
       s.machines = this.model.toJSON().map((m) => ({ label: m.label, status: m.status, online: m.online, windows: m.windows.length, tasks: m.windows.reduce((n, w) => n + w.tasks.length, 0) }));
       s.rejected = [...this.rejected.values()];
-      s.staleWindows = this.staleWindows();
+      s.outdatedWindows = this.outdatedWindows();
     }
     return s;
   }

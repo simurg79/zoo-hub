@@ -17,6 +17,8 @@ const MAX_UI_FILE_BYTES = 20 * 1024 * 1024;
 const PUBLISH_DEBOUNCE_MS = 500;
 const ABORT_HOLD_MS = 2000;
 const ALERT_MARGIN_MS = 3000;
+const INACTIVE_AFTER_MS = 10 * 60000;
+const INACTIVE_CHECK_MS = 60000;
 
 /** Roo's task folders: %APPDATA%\Code\User\globalStorage\rooveterinaryinc.roo-cline\tasks (or Roo's custom storage path). */
 function rooTasksDir(context) {
@@ -29,11 +31,22 @@ function rooTasksDir(context) {
 
 /** Watches Roo Code's exported API in this window and keeps a small per-task state table. Emits 'changed'. */
 class RooWatcher extends EventEmitter {
-  constructor({ log, tasksDir, abortHoldMs = ABORT_HOLD_MS }) {
+  constructor({ log, tasksDir, abortHoldMs = ABORT_HOLD_MS, inactiveAfterMs = INACTIVE_AFTER_MS, inactiveCheckMs = INACTIVE_CHECK_MS }) {
     super();
     this.log = log; this.tasksDir = tasksDir; this.abortHoldMs = abortHoldMs;
+    this.inactiveAfterMs = inactiveAfterMs; this.inactiveCheckMs = inactiveCheckMs; this.inactiveTimer = null;
     this.tasks = new Map(); this.rooVersion = null; this.api = null; this.handlers = []; this.timer = null;
     this.heldAborts = new Map();
+  }
+
+  /** Inactivity is display-only, not a task state. */
+  checkInactive(now = Date.now()) {
+    let changed = false;
+    for (const t of this.tasks.values()) {
+      const inactive = t.source === 'api' && t.state === State.Running && now - t.lastActivityAt >= this.inactiveAfterMs;
+      if (inactive !== (t.inactive === true)) { t.inactive = inactive; changed = true; }
+    }
+    if (changed) this.changed();
   }
 
   /** Live Roo follow-up auto-approval settings, or null without an API. */
@@ -68,6 +81,7 @@ class RooWatcher extends EventEmitter {
     const openId = stack.length ? stack[stack.length - 1] : null;
     if (typeof openId === 'string' && openId) await this.loadFromDisk(openId);
     this.log.info(`Roo Code ${this.rooVersion || '?'} found; ${openId ? 'a task is' : 'no task'} open in this window`);
+    this.inactiveTimer = setInterval(() => this.checkInactive(), this.inactiveCheckMs);
     this.changed();
     return true;
   }
@@ -84,7 +98,13 @@ class RooWatcher extends EventEmitter {
       let taskId;
       if (name === 'message') {
         const p = args[0] || {};
-        if (!p.message || p.message.partial === true) return; // streaming: cheap exit
+        if (p.message && p.message.partial === true) {
+          // Count streaming as activity; publish only if it clears the hint.
+          const s = typeof p.taskId === 'string' && this.tasks.get(p.taskId);
+          if (s && s.source === 'api') { s.lastActivityAt = Date.now(); if (s.inactive) { s.inactive = false; this.changed(); } }
+          return;
+        }
+        if (!p.message) return;
         taskId = p.taskId; ev.message = p.message;
       } else if (name === 'taskSpawned' || name === 'taskDelegated') {
         taskId = args[0];
@@ -106,6 +126,7 @@ class RooWatcher extends EventEmitter {
       let changed = applyEvent(t, ev);
       if (name === 'message') changed = this.deferredAsk(t, ev.message) || changed;
       if (t.state !== State.NeedsAnswer && t.alertAfter) { t.alertAfter = null; changed = true; }
+      if (t.inactive) { t.inactive = false; changed = true; }
       if (changed || name === 'taskSpawned' || name === 'taskDelegated') this.changed();
     } catch (e) { this.log.warn(`Roo event ${name} could not be handled: ${e.message}`); }
   }
@@ -153,6 +174,7 @@ class RooWatcher extends EventEmitter {
       changed = applyEvent(t, { name: 'taskAborted' });
     }
     if (t.state !== State.NeedsAnswer) t.alertAfter = null;
+    if (t.inactive && t.state !== State.Running) { t.inactive = false; changed = true; }
     if (changed) this.changed();
   }
 
@@ -205,12 +227,12 @@ class RooWatcher extends EventEmitter {
     return [...this.tasks.values()].sort((a, b) => b.lastActivityAt - a.lastActivityAt).slice(0, MAX_TASKS).map((t) => ({
       taskId: t.taskId, parentTaskId: t.parentTaskId, title: t.title, mode: t.mode, state: t.state, detail: t.detail,
       stateSince: t.stateSince, lastActivityAt: t.lastActivityAt, costUsd: t.costUsd, source: t.source,
-      isSubtask: t.isSubtask === true, alertAfter: t.alertAfter || null,
+      isSubtask: t.isSubtask === true, alertAfter: t.alertAfter || null, inactive: t.inactive === true,
     }));
   }
 
   dispose() {
-    clearTimeout(this.timer);
+    clearTimeout(this.timer); clearInterval(this.inactiveTimer);
     for (const timer of this.heldAborts.values()) clearTimeout(timer);
     this.heldAborts.clear();
     if (this.api) {

@@ -1,11 +1,15 @@
 'use strict';
 const net = require('net');
+const { performance } = require('perf_hooks');
 const fs = require('fs');
 const crypto = require('crypto');
 const { EventEmitter } = require('events');
 const { SCHEMA, ndjson, median, pushCapped } = require('./protocol');
 
 const INCOMPATIBLE_RETRY_MS = 5 * 60000;
+const DEFAULT_HEARTBEAT_MS = 15000;
+const MAX_HEARTBEAT_MS = 300000;
+const STALE_INTERVALS = 3;
 
 function tryDirect(port, timeoutMs) {
   return new Promise((resolve) => {
@@ -170,7 +174,10 @@ class MachineLink extends EventEmitter {
     this.windows = new Map(); this.hub = null; this.retryTimer = null; this.members = new Set(); this.warmTimer = null;
     this.diskDir = o.diskDir || null; this.disk = null; this.diskJson = new Map(); this.diskTimer = null;
     this.diskOptions = o.diskOptions || null;
+    this.minHeartbeatMs = o.minHeartbeatMs === undefined ? 5000 : o.minHeartbeatMs;
+    this.aliveTimer = null; this.staleTimer = null; this.checkIns = new Map();
   }
+  heartbeatMs() { return (this.hubOptions && this.hubOptions.heartbeatMs) || DEFAULT_HEARTBEAT_MS; }
   status() { return { role: this.role, windows: this.role === 'uplink' ? this.windows.size : null, hub: this.hub ? this.hub.status() : null }; }
   start() { this.stopped = false; this.tryLead(); }
   later(fn, ms) { clearTimeout(this.retryTimer); this.retryTimer = setTimeout(fn, ms); }
@@ -200,11 +207,15 @@ class MachineLink extends EventEmitter {
       this.memberWrite = ndjson(sock, () => {});
       this.log.info('machine uplink: another VS Code window carries this machine\'s connection; sending tasks through it');
       this.warmToken();
+      const alive = () => { if (this.memberWrite) this.memberWrite({ type: 'alive', heartbeatMs: this.heartbeatMs() }); };
+      alive();
+      clearInterval(this.aliveTimer);
+      this.aliveTimer = setInterval(alive, this.heartbeatMs());
       this.publishOwn();
       this.emit('status');
     });
     sock.on('close', () => {
-      if (this.memberSock === sock) { this.memberSock = null; this.memberWrite = null; }
+      if (this.memberSock === sock) { this.memberSock = null; this.memberWrite = null; clearInterval(this.aliveTimer); this.aliveTimer = null; }
       if (this.stopped) return;
       this.role = 'starting'; this.emit('status');
       this.later(() => this.tryLead(), joined ? 200 + Math.floor(Math.random() * 1500) : 1000 + Math.floor(Math.random() * 2000));
@@ -230,7 +241,18 @@ class MachineLink extends EventEmitter {
     this.hub.on('status', () => this.emit('status'));
     this.hub.start();
     if (this.diskDir) this.startDisk();
+    this.staleTimer = setInterval(() => this.checkStale(performance.now()), 1000);
     this.emit('status');
+  }
+
+  /** Three missed check-ins mark a window stale, but only after its first `alive`. */
+  checkStale(now) {
+    for (const c of this.checkIns.values()) {
+      const w = c.windowId && this.windows.get(c.windowId);
+      if (!w || w.stale || c.lastAt === null || now - c.lastAt < STALE_INTERVALS * c.intervalMs) continue;
+      w.stale = true;
+      if (this.hub) this.hub.sendWindow(w);
+    }
   }
 
   startDisk() {
@@ -267,18 +289,32 @@ class MachineLink extends EventEmitter {
   }
 
   onMember(sock) {
-    let wid = null;
+    const checkIn = { windowId: null, lastAt: null, intervalMs: DEFAULT_HEARTBEAT_MS };
     this.members.add(sock);
+    this.checkIns.set(sock, checkIn);
     sock.on('error', () => {});
     ndjson(sock, (m) => {
+      if (m.type === 'alive') {
+        const hb = typeof m.heartbeatMs === 'number' && Number.isFinite(m.heartbeatMs) ? m.heartbeatMs : DEFAULT_HEARTBEAT_MS;
+        checkIn.intervalMs = Math.min(MAX_HEARTBEAT_MS, Math.max(this.minHeartbeatMs, hb));
+      }
+      if (checkIn.lastAt !== null || m.type === 'alive') checkIn.lastAt = performance.now();
       if (m.type === 'window' && typeof m.windowId === 'string') {
-        const { type, clockOffsetMs, ...w } = m; // eslint-disable-line no-unused-vars
-        wid = w.windowId; this.windows.set(wid, w);
+        const { type, clockOffsetMs, stale, ...w } = m; // eslint-disable-line no-unused-vars
+        checkIn.windowId = w.windowId; this.windows.set(w.windowId, w);
         if (this.hub) this.hub.sendWindow(w);
         this.scheduleDisk();
+      } else if (m.type === 'alive') {
+        const w = checkIn.windowId && this.windows.get(checkIn.windowId);
+        if (w && w.stale) { delete w.stale; if (this.hub) this.hub.sendWindow(w); }
       }
     });
-    sock.on('close', () => { this.members.delete(sock); if (wid && this.windows.delete(wid) && this.hub) this.hub.sendGone(wid); this.scheduleDisk(); });
+    sock.on('close', () => {
+      this.members.delete(sock); this.checkIns.delete(sock);
+      const wid = checkIn.windowId;
+      if (wid && this.windows.delete(wid) && this.hub) this.hub.sendGone(wid);
+      this.scheduleDisk();
+    });
   }
 
   publishOwn() {
@@ -291,6 +327,7 @@ class MachineLink extends EventEmitter {
   stop() {
     this.stopped = true;
     clearTimeout(this.retryTimer); clearInterval(this.warmTimer); clearTimeout(this.diskTimer);
+    clearInterval(this.aliveTimer); clearInterval(this.staleTimer);
     if (this.disk) this.disk.stop();
     if (this.hub) this.hub.stop();
     for (const s of this.members) s.destroy();

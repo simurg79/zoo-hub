@@ -59,6 +59,9 @@ The hub runs only in a Windows window.
   *Zoo Hub: Show all machines on this computer (enable hub)* on the new one. Enable it on one computer only.
 - Machines show *Late* after 3 missed check-ins and *Offline* after 10, without alerts. The view shows
   **Hub disconnected** when the hub cannot check machines because its tunnel is down or the computer slept.
+- If a window stops checking in but its machine still reports, it shows *stale*. Its tasks show their last known
+  state, don't count toward "needs you" and don't alert. After 10 minutes without Roo events, a running task
+  shows "no Roo events for ...": a hint, not an alert or a failure.
 - Diagnostics: *Zoo Hub: Show connection status* (also lists windows that still need a reload after an update),
   *Zoo Hub: Show log*, `scripts\status.ps1`, `%LOCALAPPDATA%\ZooHub\logs`, and inside WSL
   `~/.local/share/ZooHub/logs`.
