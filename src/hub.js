@@ -1,13 +1,25 @@
 'use strict';
 const net = require('net');
+const path = require('path');
 const { EventEmitter } = require('events');
 const { performance } = require('perf_hooks');
-const { SCHEMA, ndjson, sleep } = require('./protocol');
+const { SCHEMA, LOCAL_MAX_LINE, ndjson, sleep } = require('./protocol');
 const { HubModel } = require('./model');
 const { planNotifications, machineName } = require('./notify');
+const { TrafficCounter } = require('./traffic');
+const { dataDir } = require('./log');
 
 const INCOMPATIBLE_RETRY_MS = 5 * 60000;
 const MAX_SEEN = 2000;
+const TRAFFIC_SAVE_MS = 60000;
+
+/** Viewer state in parts, so no single message carries every window. */
+function writeState(write, st) {
+  if (!st || !Array.isArray(st.machines)) { write({ type: 'state', state: st }); write({ type: 'stateEnd' }); return; }
+  write({ type: 'state', state: { ...st, machines: st.machines.map((m) => ({ ...m, windows: [] })) } });
+  for (const m of st.machines) for (const window of m.windows) write({ type: 'machineWindow', machineId: m.machineId, window });
+  write({ type: 'stateEnd' });
+}
 
 /**
  * The first hub window to listen on 127.0.0.1:<port> hosts state and the private dev tunnel; the others view its state.
@@ -18,6 +30,7 @@ class HubRole extends EventEmitter {
     super();
     this.log = o.log; this.port = o.port; this.useTunnel = o.useTunnel !== false; this.tokenSource = o.tokenSource;
     this.tunnelLabel = o.tunnelLabel; this.version = o.version;
+    this.trafficFile = o.trafficFile || path.join(dataDir(), 'traffic.json'); this.traffic = null; this.trafficTimer = null;
     this.minHeartbeatMs = o.minHeartbeatMs === undefined ? 5000 : o.minHeartbeatMs;
     this.notifyConfig = o.notifyConfig || (() => ({ attention: true, done: true }));
     this.role = 'starting'; this.model = null; this.server = null; this.viewers = new Set(); this.owners = new Map(); this.sockets = new Set();
@@ -46,6 +59,8 @@ class HubRole extends EventEmitter {
     if (this.stopped) { server.close(); return; }
     this.server = server; this.role = 'host'; this.model = new HubModel({ minHeartbeatMs: this.minHeartbeatMs });
     this.incompatible = null;
+    this.traffic = new TrafficCounter(this.trafficFile);
+    this.trafficTimer = setInterval(() => this.traffic.save(), TRAFFIC_SAVE_MS);
     server.on('error', (e) => this.log.warn(`hub: server error: ${e.message}`));
     this.log.info(`hub: this window hosts the hub (127.0.0.1:${this.port})`);
     this.sweepTimer = setInterval(() => this.sweep(Date.now(), performance.now()), 1000);
@@ -154,22 +169,26 @@ class HubRole extends EventEmitter {
   }
 
   onConn(sock) {
-    let kind = null; let machineId = null;
+    let kind = null; let machineId = null; let relayed = false;
     this.sockets.add(sock);
     sock.on('error', () => {});
-    const write = ndjson(sock, (m) => {
+    const rawWrite = ndjson(sock, (m, bytes) => {
       const now = Date.now();
+      if (relayed && this.traffic) this.traffic.received(bytes);
       if (!kind) {
         if (m.type !== 'hello') { sock.destroy(); return; }
         if (m.schema !== SCHEMA) { kind = 'rejected'; this.reject(sock, write, m); return; }
         if (m.role === 'viewer') {
           kind = 'viewer'; this.viewers.add(write);
           write({ type: 'welcome', schema: SCHEMA, hubVersion: this.version });
-          write({ type: 'state', state: this.snapshot() });
+          writeState(write, this.snapshot());
           return;
         }
         if (m.role === 'uplink' && typeof m.machineId === 'string' && m.machineId) {
           kind = 'uplink'; machineId = m.machineId;
+          // Only relay traffic counts; the hello itself arrived before we knew.
+          relayed = m.via === 'tunnel';
+          if (relayed && this.traffic) this.traffic.received(bytes);
           this.rejected.delete(machineId);
           const prev = this.owners.get(machineId);
           this.owners.set(machineId, sock);
@@ -189,12 +208,18 @@ class HubRole extends EventEmitter {
       if (this.owners.get(machineId) !== sock) return; // superseded stream: ignore
       let tr = [];
       if (m.type === 'ping') { write({ type: 'pong', id: m.id, hubTime: now }); tr = this.model.heartbeat(machineId, now); }
-      else if (m.type === 'machineSync') tr = this.model.sync(machineId, m.windows, m.clockOffsetMs, now);
+      else if (m.type === 'machineSync') tr = this.model.sync(machineId, m.windows, m.clockOffsetMs, now, m.windowIds, m.omitted);
       else if (m.type === 'window') tr = this.model.window(machineId, m, m.clockOffsetMs, now);
       else if (m.type === 'windowGone') tr = this.model.windowGone(machineId, m.windowId, now);
+      else if (m.type === 'diskOmitted') tr = this.model.omitted(machineId, m.omitted, now);
       if (tr.length) this.onTransitions(tr);
       if (m.type !== 'ping' || tr.length) this.schedulePublish();
     }, (e) => this.log.warn(`hub: message handling failed: ${e.message}`));
+    const write = (obj) => {
+      const bytes = rawWrite(obj);
+      if (relayed && this.traffic) this.traffic.sent(bytes);
+      return bytes;
+    };
     sock.on('close', () => {
       this.sockets.delete(sock);
       if (kind === 'viewer') this.viewers.delete(write);
@@ -207,7 +232,7 @@ class HubRole extends EventEmitter {
     this.role = 'viewer';
     const sock = net.connect({ port: this.port, host: '127.0.0.1' });
     this.viewerSock = sock;
-    let welcomed = false; let incompatible = false;
+    let welcomed = false; let incompatible = false; let assembling;
     sock.on('error', () => {});
     const giveUp = (why) => {
       incompatible = true;
@@ -223,9 +248,15 @@ class HubRole extends EventEmitter {
         welcomed = true; this.incompatible = null; return;
       }
       if (!welcomed) { giveUp('the hub on this computer uses an older schema (state sent before welcome)'); return; }
-      if (m.type === 'state') { this.viewerState = m.state; this.emit('state', m.state); }
-      else if (m.type === 'notify' && Array.isArray(m.items)) this.emit('notify', m.items);
-    });
+      if (m.type === 'state') assembling = m.state;
+      else if (m.type === 'machineWindow' && assembling && Array.isArray(assembling.machines)) {
+        const machine = assembling.machines.find((x) => x.machineId === m.machineId);
+        if (machine && m.window) machine.windows.push(m.window);
+      } else if (m.type === 'stateEnd' && assembling !== undefined) {
+        this.viewerState = assembling; assembling = undefined;
+        this.emit('state', this.viewerState);
+      } else if (m.type === 'notify' && Array.isArray(m.items)) this.emit('notify', m.items);
+    }, undefined, LOCAL_MAX_LINE);
     sock.once('connect', () => {
       this.viewerWrite = write;
       this.log.info('hub: another VS Code window on this computer hosts the hub; this window shows its view');
@@ -254,7 +285,7 @@ class HubRole extends EventEmitter {
       this.publishTimer = null;
       const st = this.snapshot();
       this.emit('state', st);
-      if (this.role === 'host') for (const w of this.viewers) w({ type: 'state', state: st });
+      if (this.role === 'host') for (const w of this.viewers) writeState(w, st);
     }, delay);
   }
 
@@ -286,13 +317,15 @@ class HubRole extends EventEmitter {
       s.machines = this.model.toJSON().map((m) => ({ label: m.label, status: m.status, online: m.online, windows: m.windows.length, tasks: m.windows.reduce((n, w) => n + w.tasks.length, 0) }));
       s.rejected = [...this.rejected.values()];
       s.outdatedWindows = this.outdatedWindows();
+      if (this.traffic) s.traffic = this.traffic.text();
     }
     return s;
   }
 
   stop() {
     this.stopped = true;
-    clearTimeout(this.retryTimer); clearInterval(this.sweepTimer); clearTimeout(this.publishTimer);
+    clearTimeout(this.retryTimer); clearInterval(this.sweepTimer); clearTimeout(this.publishTimer); clearInterval(this.trafficTimer);
+    if (this.traffic) this.traffic.save();
     if (this.hostHandle) { this.hostHandle.dispose(); this.hostHandle = null; }
     for (const s of this.sockets) s.destroy();
     this.sockets.clear(); this.owners.clear(); this.viewers.clear(); this.pending.clear();

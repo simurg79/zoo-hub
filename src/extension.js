@@ -9,7 +9,7 @@ const { RooWatcher, rooTasksDir } = require('./roo');
 const { MachineLink } = require('./uplink');
 const { HubRole } = require('./hub');
 const { TokenSource } = require('./tunnel');
-const { HubTree, statusText } = require('./tree');
+const { HubTree, statusText, taskDocument } = require('./tree');
 const toast = require('./toast');
 const { windowRole } = require('./role');
 const { DEFAULT_HUB_PORT, DEFAULT_TUNNEL_LABEL, SCHEMA, localEndpoint } = require('./protocol');
@@ -17,7 +17,7 @@ const { DEFAULT_HUB_PORT, DEFAULT_TUNNEL_LABEL, SCHEMA, localEndpoint } = requir
 let running = null;
 
 const HUB_COMMANDS = ['zooHub.enableHub', 'zooHub.disableHub', 'zooHub.refresh', 'zooHub.renameMachine', 'zooHub.forgetMachine'];
-const ALL_COMMANDS = [...HUB_COMMANDS, 'zooHub.showLog', 'zooHub.status', 'zooHub.signIn'];
+const ALL_COMMANDS = [...HUB_COMMANDS, 'zooHub.showTask', 'zooHub.showLog', 'zooHub.status', 'zooHub.signIn'];
 const WINDOWS_ONLY_TEXT = 'Zoo Hub: Run this from a Windows window on the hub computer.';
 
 /** Random id created once per machine and user in %LOCALAPPDATA%\\ZooHub\\machine-id. */
@@ -161,6 +161,16 @@ async function activate(context) {
     render();
   }));
   reg('zooHub.forgetMachine', hubCommand((node) => { if (node && node.machineId && r.hub) r.hub.forget(node.machineId); }));
+  const taskDocs = new Map();
+  r.disposables.push(vscode.workspace.registerTextDocumentContentProvider('zoohub-task', { provideTextDocumentContent: (uri) => taskDocs.get(uri.path) || '' }));
+  reg('zooHub.showTask', hubCommand(async (detail) => {
+    if (!detail || typeof detail.taskId !== 'string') return;
+    const key = `/${detail.taskId}`;
+    taskDocs.set(key, taskDocument(detail));
+    if (taskDocs.size > 50) taskDocs.delete(taskDocs.keys().next().value);
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.parse(`zoohub-task:${key}`));
+    await vscode.window.showTextDocument(doc, { preview: true });
+  }));
   reg('zooHub.showLog', () => channel.show());
   reg('zooHub.status', () => {
     const lines = [];
@@ -174,6 +184,7 @@ async function activate(context) {
       lines.push(`Hub on this computer: ${s.role}, tunnel ${s.tunnel.state}${s.tunnel.error ? ` (${s.tunnel.error})` : ''}${s.incompatible ? ` (incompatible: ${s.incompatible})` : ''}`);
       if (s.rejected && s.rejected.length) lines.push(`Rejected (protocol schema differs from ${SCHEMA}): ${s.rejected.map((p) => `${p.name} schema ${p.schema === undefined ? '?' : p.schema}, Zoo Hub ${p.version || '?'}`).join('; ')}`);
       if (s.role === 'viewer') lines.push('Rejected peers and windows needing a reload: run this in the window that hosts the hub');
+      if (s.traffic) lines.push(s.traffic);
       if (s.outdatedWindows) {
         lines.push(s.outdatedWindows.length
           ? `Windows needing a reload (not on Zoo Hub ${version}): ${s.outdatedWindows.map((w) => `${w.machine} · ${w.workspace || '(no folder)'} (${w.version})`).join('; ')}. Windows not seen yet are not listed`

@@ -295,9 +295,7 @@ test('inactivity: ten-minute boundary, no alert, and Roo events clear and publis
       await until(() => atHub()?.inactive === true, 2000, 'hint published at the boundary');
       assert.equal(atHub().state, 'running');
       assert.equal(atHub().stateSince, stateSince);
-      const saved = hub.model.findTask('A', 'w', 'saved');
-      assert.equal(saved.state, 'running');
-      assert.equal(saved.inactive, false);
+      assert.equal(hub.model.findTask('A', 'w', 'saved'), null, 'the previous active task is no longer in the task stack');
       const previousActivity = atHub().lastActivityAt;
       clear();
       await until(() => atHub()?.inactive === false, 2000, 'clearing published');

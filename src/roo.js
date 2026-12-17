@@ -3,17 +3,15 @@ const vscode = require('vscode');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { State, newTask, applyEvent, savedState, cleanTitle, followupDelayMs, askDetail } = require('./state');
+const { State, RUNNING_EVENTS, newTask, applyEvent, savedState, cleanTitle, followupDelayMs, askDetail } = require('./state');
+const { readMessages } = require('./history');
 
 const ROO_EXTENSION_ID = 'RooVeterinaryInc.roo-cline';
 const ROO_EVENTS = [
   'taskCreated', 'taskStarted', 'taskCompleted', 'taskAborted', 'taskActive', 'taskInteractive',
   'taskResumable', 'taskIdle', 'taskPaused', 'taskUnpaused', 'taskSpawned', 'taskDelegated',
-  'taskDelegationResumed', 'taskAskResponded', 'taskModeSwitched', 'taskTokenUsageUpdated', 'message',
+  'taskAskResponded', 'taskModeSwitched', 'taskTokenUsageUpdated', 'message',
 ];
-const KEEP_FINISHED_MS = 12 * 3600 * 1000;
-const MAX_TASKS = 40;
-const MAX_UI_FILE_BYTES = 20 * 1024 * 1024;
 const PUBLISH_DEBOUNCE_MS = 500;
 const ABORT_HOLD_MS = 2000;
 const ALERT_MARGIN_MS = 3000;
@@ -29,14 +27,48 @@ function rooTasksDir(context) {
   try { return path.join(path.dirname(context.globalStorageUri.fsPath), 'rooveterinaryinc.roo-cline', 'tasks'); } catch { return null; }
 }
 
-/** Watches Roo Code's exported API in this window and keeps a small per-task state table. Emits 'changed'. */
+/**
+ * Watches Roo Code's exported API in this window. Publishes only the task stack of the active task (the task of
+ * the last running event): that task and its parentTaskId chain, without siblings. Emits 'changed'.
+ */
 class RooWatcher extends EventEmitter {
   constructor({ log, tasksDir, abortHoldMs = ABORT_HOLD_MS, inactiveAfterMs = INACTIVE_AFTER_MS, inactiveCheckMs = INACTIVE_CHECK_MS }) {
     super();
     this.log = log; this.tasksDir = tasksDir; this.abortHoldMs = abortHoldMs;
     this.inactiveAfterMs = inactiveAfterMs; this.inactiveCheckMs = inactiveCheckMs; this.inactiveTimer = null;
     this.tasks = new Map(); this.rooVersion = null; this.api = null; this.handlers = []; this.timer = null;
-    this.heldAborts = new Map(); this.disposed = false;
+    this.heldAborts = new Map(); this.disposed = false; this.activeId = null;
+  }
+
+  /** Active task first, then its ancestors; stops at a missing or repeated id. */
+  chainIds() {
+    const ids = [];
+    let id = this.activeId;
+    while (id && this.tasks.has(id) && !ids.includes(id)) { ids.push(id); id = this.tasks.get(id).parentTaskId; }
+    return ids;
+  }
+
+  /** Load missing ancestors from saved files (a parent pruned while its child ran alone, or after a reload), then publish. */
+  async resolveChain() {
+    const seen = new Set();
+    let id = this.activeId;
+    while (id && !seen.has(id)) {
+      seen.add(id);
+      if (!this.tasks.has(id)) {
+        await this.loadFromDisk(id);
+        if (this.disposed || !this.tasks.has(id)) break;
+      }
+      id = this.tasks.get(id).parentTaskId;
+    }
+    if (!this.disposed) this.changed();
+  }
+
+  setParent(childId, parentId) {
+    const child = this.get(childId);
+    if (child.parentTaskId === parentId) return false;
+    child.parentTaskId = parentId;
+    if (this.chainIds().includes(childId)) this.resolveChain().catch((e) => this.log.warn(`loading the task stack failed: ${e.message}`));
+    return true;
   }
 
   /** Inactivity is display-only, not a task state. */
@@ -80,7 +112,11 @@ class RooWatcher extends EventEmitter {
     try { stack = (typeof api.getCurrentTaskStack === 'function' && api.getCurrentTaskStack()) || []; } catch { stack = []; }
     if (!Array.isArray(stack)) stack = [];
     const openId = stack.length ? stack[stack.length - 1] : null;
-    if (typeof openId === 'string' && openId) await this.loadFromDisk(openId);
+    if (typeof openId === 'string' && openId) {
+      if (!this.activeId) this.activeId = openId;
+      await this.loadFromDisk(openId);
+      if (!this.disposed) await this.resolveChain();
+    }
     // dispose() may have run during the await; it already removed the handlers.
     if (this.disposed) return false;
     this.log.info(`Roo Code ${this.rooVersion || '?'} found; ${openId ? 'a task is' : 'no task'} open in this window`);
@@ -112,7 +148,7 @@ class RooWatcher extends EventEmitter {
       } else if (name === 'taskSpawned' || name === 'taskDelegated') {
         taskId = args[0];
         const child = args[1];
-        if (typeof child === 'string' && child) { const c = this.get(child); c.parentTaskId = taskId; }
+        if (typeof child === 'string' && child && typeof taskId === 'string' && taskId) this.setParent(child, taskId);
       } else if (name === 'taskModeSwitched') {
         taskId = args[0]; ev.mode = args[1];
       } else if (name === 'taskTokenUsageUpdated' || name === 'taskCompleted') {
@@ -125,6 +161,10 @@ class RooWatcher extends EventEmitter {
       if (name === 'taskCreated' || name === 'taskStarted') this.cancelAbort(taskId);
       const t = this.get(taskId);
       t.source = 'api';
+      if (RUNNING_EVENTS.has(name) && this.activeId !== taskId) {
+        this.activeId = taskId;
+        this.resolveChain().catch((e) => this.log.warn(`loading the task stack failed: ${e.message}`));
+      }
       if (name === 'taskAborted' && t.state !== State.Done) { this.holdAbort(taskId); return; }
       let changed = applyEvent(t, ev);
       if (name === 'message') changed = this.deferredAsk(t, ev.message) || changed;
@@ -172,7 +212,7 @@ class RooWatcher extends EventEmitter {
     let changed;
     if (h.status === 'delegated' || child) {
       changed = applyEvent(t, { name: 'taskDelegated' });
-      if (child) { const c = this.get(child); if (c.parentTaskId !== taskId) { c.parentTaskId = taskId; changed = true; } }
+      if (child && this.setParent(child, taskId)) changed = true;
     } else {
       changed = applyEvent(t, { name: 'taskAborted' });
     }
@@ -181,28 +221,39 @@ class RooWatcher extends EventEmitter {
     if (changed) this.changed();
   }
 
-  /** Seed the open task's state from saved messages (small files only). */
+  /** Seed a task (the open one or an ancestor) from its saved files. Adds nothing when neither file exists. */
   async loadFromDisk(taskId) {
     if (!this.tasksDir || this.tasks.has(taskId)) return;
     const dir = path.join(this.tasksDir, taskId);
     const t = newTask(taskId);
     t.source = 'disk';
-    let h = {};
+    let h = null;
     try { h = JSON.parse(await fs.promises.readFile(path.join(dir, 'history_item.json'), 'utf8')) || {}; } catch { /* optional */ }
-    try {
-      const file = path.join(dir, 'ui_messages.json');
-      const st = await fs.promises.stat(file);
-      if (st.size <= MAX_UI_FILE_BYTES) {
-        const now = Date.now();
-        const delayOf = (m) => followupDelayMs(this.followupSettings(), m);
-        const d = savedState(JSON.parse(await fs.promises.readFile(file, 'utf8')), h, st.mtimeMs, now, { deferFollowup: (m) => delayOf(m) !== null });
-        t.state = d.state; t.detail = d.detail; t.title = d.title; t.stateSince = d.stateSince;
-        t.lastAsk = d.lastAsk; t.pendingDetail = d.detail;
-        if (d.deferredAsk) t.alertAfter = Math.max(now, d.askTs) + delayOf(d.deferredAsk) + ALERT_MARGIN_MS;
-      } else {
-        t.state = h.status === 'completed' ? State.Done : State.Unknown; t.detail = '(task history too large to inspect)';
-      }
-    } catch { t.state = State.Unknown; }
+    const file = path.join(dir, 'ui_messages.json');
+    let st = null;
+    try { st = await fs.promises.stat(file); } catch { /* optional */ }
+    if (!h && !st) return;
+    h = h || {};
+    if (!st) {
+      // History alone still says whether the task is delegated or completed.
+      const d = savedState([], h, Date.now());
+      t.state = d.state; t.stateSince = d.stateSince;
+    } else {
+      try {
+        const read = await readMessages(file);
+        if (read.tooLarge) {
+          t.state = h.status === 'completed' ? State.Done : State.Unknown; t.detail = '(task history too large to inspect)';
+        } else {
+          const now = Date.now();
+          const delayOf = (m) => followupDelayMs(this.followupSettings(), m);
+          const d = savedState(read.messages, h, st.mtimeMs, now, { deferFollowup: (m) => delayOf(m) !== null });
+          // A tail's first reply is mid-conversation; use the saved task title instead.
+          t.state = d.state; t.detail = d.detail; t.title = read.tail ? null : d.title; t.stateSince = d.stateSince;
+          t.lastAsk = d.lastAsk; t.pendingDetail = d.detail;
+          if (d.deferredAsk) t.alertAfter = Math.max(now, d.askTs) + delayOf(d.deferredAsk) + ALERT_MARGIN_MS;
+        }
+      } catch { t.state = State.Unknown; }
+    }
     if (!t.title) t.title = cleanTitle(h.task);
     if (typeof h.mode === 'string') t.mode = h.mode;
     if (typeof h.totalCost === 'number') t.costUsd = h.totalCost;
@@ -215,19 +266,15 @@ class RooWatcher extends EventEmitter {
     this.timer = setTimeout(() => { this.timer = null; this.prune(); this.emit('changed'); }, PUBLISH_DEBOUNCE_MS);
   }
 
-  prune(now = Date.now()) {
-    for (const [id, t] of this.tasks) {
-      if ((t.state === State.Done || t.state === State.Aborted) && now - t.stateSince > KEEP_FINISHED_MS) this.tasks.delete(id);
-    }
-    if (this.tasks.size > MAX_TASKS) {
-      const old = [...this.tasks.values()].sort((a, b) => a.lastActivityAt - b.lastActivityAt).slice(0, this.tasks.size - MAX_TASKS);
-      for (const t of old) this.tasks.delete(t.taskId);
-    }
+  /** Keep the task stack, and tasks with a held abort until their read decides them (a parent learns its child only then). */
+  prune() {
+    const keep = new Set(this.chainIds());
+    for (const id of this.tasks.keys()) if (!keep.has(id) && !this.heldAborts.has(id)) this.tasks.delete(id);
   }
 
-  /** Tasks to publish (no side effects). */
+  /** The task stack to publish, root first (no side effects). */
   snapshot() {
-    return [...this.tasks.values()].sort((a, b) => b.lastActivityAt - a.lastActivityAt).slice(0, MAX_TASKS).map((t) => ({
+    return this.chainIds().reverse().map((id) => this.tasks.get(id)).map((t) => ({
       taskId: t.taskId, parentTaskId: t.parentTaskId, title: t.title, mode: t.mode, state: t.state, detail: t.detail,
       stateSince: t.stateSince, lastActivityAt: t.lastActivityAt, costUsd: t.costUsd, source: t.source,
       isSubtask: t.isSubtask === true, alertAfter: t.alertAfter || null, inactive: t.inactive === true,

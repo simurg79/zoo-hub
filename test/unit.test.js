@@ -142,7 +142,7 @@ test('notifications: an ask with a future alertAfter is deferred and left out of
   assert.deepEqual(r.items.map((n) => n.key).sort(), ['c:needs_answer:1', 'init:A:1:0']);
 });
 
-test('saved task files: state from the last message, grouped by folder, live tasks excluded, changes picked up', async () => {
+test('saved task files: state from the last message, newest task per folder only, live tasks excluded, changes picked up', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zoohub-disk-'));
   const mk = (id, msgs, hist, ageMs = 0) => {
     const d = path.join(dir, id); fs.mkdirSync(d);
@@ -157,11 +157,15 @@ test('saved task files: state from the last message, grouped by folder, live tas
   await d.start();
   try {
     assert.equal(d.tasks.size, 2, 'the 3-day-old task is ignored');
+    // Make 'a' the folder's most recent saved task; 'b' is then an older task and is ignored.
+    d.tasks.get('a').t.lastActivityAt = Date.now() + 1000;
     const wins = d.windows(() => false);
     assert.equal(wins.length, 1); assert.equal(wins[0].source, 'disk'); assert.equal(wins[0].workspace, 'C:\\git\\pgvector');
-    const byId = Object.fromEntries(wins[0].tasks.map((t) => [t.taskId, t]));
-    assert.equal(byId.a.state, 'needs_answer'); assert.match(byId.a.detail, /HNSW/); assert.equal(byId.a.costUsd, 0.5); assert.equal(byId.b.state, 'running');
-    assert.equal(d.windows((id) => id === 'a')[0].tasks.length, 1, 'a task reported live by a window is not repeated');
+    assert.deepEqual(wins[0].tasks.map((t) => t.taskId), ['a'], 'only the most recent saved task of the folder');
+    const [a] = wins[0].tasks;
+    assert.equal(a.state, 'needs_answer'); assert.match(a.detail, /HNSW/); assert.equal(a.costUsd, 0.5);
+    assert.equal(d.tasks.get('b').t.state, 'running');
+    assert.deepEqual(d.windows((id) => id === 'a')[0].tasks.map((t) => t.taskId), ['b'], 'a task reported live by a window is not repeated');
     const changed = new Promise((r) => { const t = setTimeout(() => r(false), 6000); d.once('changed', () => { clearTimeout(t); r(true); }); });
     fs.writeFileSync(path.join(dir, 'b', 'ui_messages.json'), JSON.stringify([{ ts: now, type: 'say', say: 'text', text: 'Bench TPC-C' }, { ts: Date.now() - 60000, type: 'ask', ask: 'command', text: 'make check' }]));
     assert.ok(await changed, 'file watcher saw the change');

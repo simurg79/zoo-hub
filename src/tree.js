@@ -33,16 +33,20 @@ function buildTree(state, aliases, now = Date.now()) {
   return out;
 }
 
+const shown = (w) => !!w.workspace || w.tasks.length > 0;
+
 function machineNode(m, aliases, now) {
   const attn = attentionOf(m);
   const name = labelOf(m, aliases);
   const item = new vscode.TreeItem(name, vscode.TreeItemCollapsibleState.Expanded);
-  const nWin = m.windows.length;
+  const visible = m.windows.filter(shown);
+  const nWin = visible.length;
   const wsl = typeof m.wslDistro === 'string' ? `WSL${m.wslDistro ? ` ${m.wslDistro}` : ''} · ` : '';
   const late = m.online && m.status === 'late' ? 'late · ' : '';
+  const omitted = m.omittedFolders ? ` · ${m.omittedFolders} saved folder${m.omittedFolders === 1 ? '' : 's'} not shown` : '';
   item.description = wsl + (m.online
-    ? `${late}${nWin} window${nWin === 1 ? '' : 's'}${attn ? ` · ${needs(attn)}` : ''}`
-    : `offline ${fmtAge(now - (m.offlineSince || m.lastSeen))}${attn ? ` · ${needs(attn)}` : ''}`);
+    ? `${late}${nWin} window${nWin === 1 ? '' : 's'}${attn ? ` · ${needs(attn)}` : ''}${omitted}`
+    : `offline ${fmtAge(now - (m.offlineSince || m.lastSeen))}${attn ? ` · ${needs(attn)}` : ''}${omitted}`);
   item.iconPath = !m.online ? icon('debug-disconnect', 'disabledForeground') : late ? icon('watch', 'charts.orange') : attn ? icon('bell-dot', 'charts.yellow') : icon('vm-active', 'charts.green');
   item.contextValue = m.online ? 'machine' : 'machine-offline';
   item.id = `m:${m.machineId}`;
@@ -50,7 +54,7 @@ function machineNode(m, aliases, now) {
   const statusLine = !m.online ? 'Offline: tasks show their last known state' : late ? 'Late: missed check-ins, may reconnect' : 'Online';
   tip.appendMarkdown(`**${name}**${wsl ? `  \n${wsl.slice(0, -3)}` : ''}  \nComputer: \`${m.host || '?'}\`  \nZoo Hub ${m.beaconVersion || '?'}  \n${statusLine} · last heard ${fmtAge(now - m.lastSeen)}`);
   item.tooltip = tip;
-  const windows = [...m.windows].sort((a, b) => baseName(a.workspace).localeCompare(baseName(b.workspace)));
+  const windows = visible.sort((a, b) => baseName(a.workspace).localeCompare(baseName(b.workspace)));
   const children = windows.map((w) => windowNode(m, w, now));
   if (!children.length && m.online) children.push(infoNode('No Roo tasks open', 'circle-outline', `info:empty:${m.machineId}`));
   return { kind: 'machine', machineId: m.machineId, item, children };
@@ -63,7 +67,7 @@ function windowNode(m, w, now) {
   item.description = w.stale ? 'stale' : `${w.tasks.length} task${w.tasks.length === 1 ? '' : 's'}${attn ? ` · ${needs(attn)}` : ''}${fromDisk ? ' · from saved task files' : ''}`;
   item.iconPath = w.stale ? icon('warning', 'charts.orange') : icon(fromDisk ? 'history' : 'window');
   item.id = `w:${m.machineId}:${w.windowId}`;
-  item.tooltip = `${w.workspace || 'No folder'}${w.stale ? '\n\nWindow not responding: tasks show their last known state.' : ''}${fromDisk ? '\n\nRead from Roo\'s saved task files: Roo editor tabs, or windows where Zoo Hub is not running yet. The state is inferred from the last saved message.' : ''}`;
+  item.tooltip = `${w.workspace || 'No folder'}${w.stale ? '\n\nWindow not responding: tasks show their last known state.' : ''}${fromDisk ? '\n\nRead from Roo\'s saved task files: the most recent saved task in a folder with no open Roo window, and its parent tasks. The state is inferred from the last saved message.' : ''}`;
   const ids = new Set(w.tasks.map((t) => t.taskId));
   const kids = new Map();
   const roots = [];
@@ -87,7 +91,8 @@ function taskNode(m, w, t, kids, order, seen, now) {
   const childNodes = sub.map((c) => taskNode(m, w, c, kids, order, seen, now));
   const item = new vscode.TreeItem(t.title || `Task ${t.taskId.slice(0, 8)}`, childNodes.length ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
   const inactive = t.inactive && !w.stale;
-  item.description = `${STATE_TEXT[t.state] || t.state} · ${fmtAge(now - t.stateSince)}${inactive ? ` · no Roo events for ${fmtAge(now - t.lastActivityAt)}` : ''}`;
+  const preview = t.state === 'needs_approval' && t.detail ? ` · ${oneLine(t.detail, 80)}` : '';
+  item.description = `${STATE_TEXT[t.state] || t.state} · ${fmtAge(now - t.stateSince)}${inactive ? ` · no Roo events for ${fmtAge(now - t.lastActivityAt)}` : ''}${preview}`;
   const ic = STATE_ICON[t.state] || STATE_ICON.unknown;
   item.iconPath = icon(ic.id, m.online && !w.stale ? ic.color : 'disabledForeground');
   item.id = `t:${m.machineId}:${w.windowId}:${t.taskId}`;
@@ -99,7 +104,15 @@ function taskNode(m, w, t, kids, order, seen, now) {
   const machine = machineName({ label: m.label || m.host || '?', wslDistro: m.wslDistro });
   tip.appendMarkdown(`\n${t.title ? `Task: ${t.title}  \n` : ''}Machine: ${machine}  \nFolder: ${w.workspace || '—'}${t.mode ? `  \nMode: ${t.mode}` : ''}${typeof t.costUsd === 'number' ? `  \nCost so far: $${t.costUsd.toFixed(2)}` : ''}  \nTask id: \`${t.taskId}\``);
   item.tooltip = tip;
+  const detail = { title: t.title || `Task ${t.taskId.slice(0, 8)}`, state: STATE_TEXT[t.state] || t.state, machine, folder: w.workspace, detail: t.detail, taskId: t.taskId };
+  item.command = { command: 'zooHub.showTask', title: 'Show task', arguments: [detail] };
   return { kind: 'task', item, children: childNodes };
+}
+
+/** Read-only detail text for zooHub.showTask. */
+function taskDocument(d) {
+  return [`Task: ${d.title}`, `State: ${d.state}`, `Machine: ${d.machine}`, `Folder: ${d.folder || '—'}`, `Task id: ${d.taskId}`, '',
+    d.detail || '(no detail)', ''].join('\n');
 }
 
 function statusText(state) {
@@ -130,4 +143,4 @@ class HubTree {
   dispose() { this.emitter.dispose(); }
 }
 
-module.exports = { HubTree, buildTree, statusText, labelOf };
+module.exports = { HubTree, buildTree, statusText, labelOf, taskDocument };
