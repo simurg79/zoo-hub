@@ -67,7 +67,7 @@ async function activate(context) {
   const windowId = crypto.randomUUID();
   const port = Number(cfg().get('hubPort', DEFAULT_HUB_PORT)) || DEFAULT_HUB_PORT;
   const tunnelLabel = String(cfg().get('tunnelLabel') || '').trim() || DEFAULT_TUNNEL_LABEL;
-  const heartbeatMs = Math.max(5, Number(cfg().get('heartbeatSeconds', 15)) || 15) * 1000;
+  const heartbeatMs = Math.min(300, Math.max(5, Number(cfg().get('heartbeatSeconds', 15)) || 15)) * 1000;
   const tokenSource = new TokenSource(log, vscode);
   const useTunnel = process.env.ZOOHUB_NO_TUNNEL !== '1'; // tests only
   const wslDistro = role.wsl ? (process.env.WSL_DISTRO_NAME || '') : null;

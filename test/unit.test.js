@@ -87,6 +87,16 @@ test('hub model: tunnel outage, sleep and clock jump give one hub-disconnected s
   }
 });
 
+test('hub model: a sweep after a clock jump never reports a future lastSeen', () => {
+  const model = new HubModel();
+  model.sweep(10000, 1000);
+  model.hello('A', {}, 19000);
+  const wallNow = 20000;
+  assert.deepStrictEqual(model.sweep(wallNow, 2000), []);
+  assert.strictEqual(model.hubDisconnected, true);
+  assert.strictEqual(model.toJSON()[0].lastSeen, wallNow, 'a heartbeat during the gap must not be shifted into the future');
+});
+
 test('hub model: attention count keeps pending questions on offline machines', () => {
   const m = new HubModel();
   m.hello('A', { heartbeatMs: 5000 }, 0);

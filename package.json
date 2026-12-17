@@ -126,6 +126,7 @@
           "type": "number",
           "default": 15,
           "minimum": 5,
+          "maximum": 300,
           "scope": "machine",
           "description": "How often this machine tells the hub it is alive. The hub shows it Late after 3 missed check-ins and Offline after 10."
         },

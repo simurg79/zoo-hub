@@ -122,10 +122,11 @@ class RooWatcher extends EventEmitter {
 
   holdAbort(taskId) {
     if (this.heldAborts.has(taskId)) return;
-    this.heldAborts.set(taskId, setTimeout(() => {
-      this.heldAborts.delete(taskId);
-      this.decideAbort(taskId).catch((e) => this.log.warn(`deciding abort of ${taskId} failed: ${e.message}`));
-    }, this.abortHoldMs));
+    // The entry stays until decideAbort finishes so a reopen during its read cancels it.
+    const token = setTimeout(() => {
+      this.decideAbort(taskId, token).catch((e) => this.log.warn(`deciding abort of ${taskId} failed: ${e.message}`));
+    }, this.abortHoldMs);
+    this.heldAborts.set(taskId, token);
   }
 
   cancelAbort(taskId) {
@@ -134,11 +135,13 @@ class RooWatcher extends EventEmitter {
   }
 
   /** Roo writes delegation after the parent's abort event; read its file to tell them apart. */
-  async decideAbort(taskId) {
+  async decideAbort(taskId, token) {
     let h = {};
     if (this.tasksDir) {
       try { h = JSON.parse(await fs.promises.readFile(path.join(this.tasksDir, taskId, 'history_item.json'), 'utf8')) || {}; } catch { h = {}; }
     }
+    if (this.heldAborts.get(taskId) !== token) return;
+    this.heldAborts.delete(taskId);
     const t = this.tasks.get(taskId);
     if (!t) return;
     const child = typeof h.awaitingChildId === 'string' && h.awaitingChildId ? h.awaitingChildId : null;
@@ -165,9 +168,12 @@ class RooWatcher extends EventEmitter {
       const file = path.join(dir, 'ui_messages.json');
       const st = await fs.promises.stat(file);
       if (st.size <= MAX_UI_FILE_BYTES) {
-        const d = savedState(JSON.parse(await fs.promises.readFile(file, 'utf8')), h, st.mtimeMs);
+        const now = Date.now();
+        const delayOf = (m) => followupDelayMs(this.followupSettings(), m);
+        const d = savedState(JSON.parse(await fs.promises.readFile(file, 'utf8')), h, st.mtimeMs, now, { deferFollowup: (m) => delayOf(m) !== null });
         t.state = d.state; t.detail = d.detail; t.title = d.title; t.stateSince = d.stateSince;
         t.lastAsk = d.lastAsk; t.pendingDetail = d.detail;
+        if (d.deferredAsk) t.alertAfter = Math.max(now, d.askTs) + delayOf(d.deferredAsk) + ALERT_MARGIN_MS;
       } else {
         t.state = h.status === 'completed' ? State.Done : State.Unknown; t.detail = '(task history too large to inspect)';
       }
