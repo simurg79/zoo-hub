@@ -10,8 +10,9 @@ Support for [Zoo Code](https://github.com/Zoo-Code-Org/Zoo-Code), the community 
 
 ## How it works
 
-- **Every VS Code window with Roo Code** reports its tasks: live through Roo's extension API, and from Roo's saved
-  task files for tasks the API doesn't report (for example Roo chats opened in an editor tab).
+- **Every VS Code window with Roo Code** reports its active task and the parent tasks above it, live through Roo's
+  extension API. For each folder with no open Roo window, the most recent task in Roo's saved task files and its
+  parents are shown. Other tasks, such as finished sibling subtasks or Roo chats in an editor tab, are not shown.
 - **One window per machine** carries the connection. If it closes, another window on that machine takes over.
 - **One computer runs the hub**: the **Zoo Hub** view in the activity bar, a status-bar count of tasks that need you,
   and notifications.
@@ -54,7 +55,8 @@ The hub runs only in a Windows window.
 ## Use
 
 - On the hub computer, open the **Zoo Hub** icon in the activity bar. Hover over a task to see its question, the
-  command waiting for approval, or its completion summary.
+  full command waiting for approval, or its completion summary; click it to open the details. A command too long to
+  send shows "(command too long to send)".
 - To move the hub, run *Zoo Hub: Stop showing all machines on this computer (disable hub)* on the old computer, then
   *Zoo Hub: Show all machines on this computer (enable hub)* on the new one. Enable it on one computer only.
 - Machines show *Late* after 3 missed check-ins and *Offline* after 10, without alerts. The view shows
@@ -62,7 +64,8 @@ The hub runs only in a Windows window.
 - If a window stops checking in but its machine still reports, it shows *stale*. Its tasks show their last known
   state, don't count toward "needs you" and don't alert. After 10 minutes without Roo events, a running task
   shows "no Roo events for ...": a hint, not an alert or a failure.
-- Diagnostics: *Zoo Hub: Show connection status* (also lists windows that still need a reload after an update),
+- Diagnostics: *Zoo Hub: Show connection status* (also lists windows that still need a reload after an update and,
+  on the hub, the relay traffic Zoo Hub measured this month),
   *Zoo Hub: Show log*, `scripts\status.ps1`, `%LOCALAPPDATA%\ZooHub\logs`, and inside WSL
   `~/.local/share/ZooHub/logs`.
 

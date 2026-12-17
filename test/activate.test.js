@@ -64,6 +64,15 @@ test('activate(): beacon reports live Roo tasks and saved-file tasks; on Windows
     const text = flat();
     assert.match(text, /Needs approval|approval/i, text);
     assert.match(text, /from saved task files/, text);
+    const liveTaskNode = provider.getChildren().flatMap((m) => m.children || []).flatMap((w) => w.children || []).find((t) => /Investigate checkpoint stall/.test(t.item.label));
+    assert.ok(liveTaskNode && liveTaskNode.item.command && liveTaskNode.item.command.command === 'zooHub.showTask');
+    vscode.__state.shownDocuments.length = 0;
+    await vscode.commands.executeCommand(liveTaskNode.item.command.command, ...liveTaskNode.item.command.arguments);
+    assert.equal(vscode.__state.shownDocuments.length, 1, 'zooHub.showTask opens a detail document');
+    const detailText = vscode.__state.shownDocuments[0].getText();
+    assert.match(detailText, /Task: Investigate checkpoint stall/);
+    assert.match(detailText, /State: Needs approval/);
+    assert.match(detailText, /pg_ctl restart/);
     const sb = vscode.__state.statusItems[vscode.__state.statusItems.length - 1];
     await until(() => /bell-dot\) 1/.test(sb.text), 3000, 'status bar attention count');
     await until(() => toasts.length >= 1, 3000, 'host toast');
@@ -106,12 +115,12 @@ test('activate(): a waiting auto-approvable ask gives one popup per hub window a
     };
     const popups = () => vscode.__state.messages.filter(([, text]) => /waiting branch|answered branch/.test(text));
     const due = Date.now() + 300;
-    ask('waiting', 'Which waiting branch?');
+    // Only the window's active task is shown: the earlier ask leaves the task stack and must never alert.
     ask('answered', 'Which answered branch?');
-    await until(() => hostTree.getChildren().some((root) => /2 need you/.test(root.item.description)), 2500, 'both asks reached the hub');
+    ask('waiting', 'Which waiting branch?');
+    await until(() => hostTree.getChildren().some((root) => /1 needs you/.test(root.item.description)), 2500, 'the active ask reached the hub');
     assert.deepEqual(popups(), []);
     assert.deepEqual(toasts, []);
-    api.emit('taskAskResponded', 'answered');
     await until(() => popups().length >= 2, 6500, 'both windows show the due alert');
     assert.ok(Date.now() >= due, 'alert was not early');
     assert.equal(popups().length, 2);

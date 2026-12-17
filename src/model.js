@@ -9,6 +9,7 @@ const LATE_INTERVALS = 3;
 const OFFLINE_INTERVALS = 10;
 const SWEEP_GAP_MS = 5000;
 const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : null);
+const whole = (v) => (typeof v === 'string' ? v : null);
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
 function normTask(t, offset, now) {
@@ -18,7 +19,7 @@ function normTask(t, offset, now) {
   const alertAfter = num(t.alertAfter);
   return {
     taskId: str(t.taskId, 80), parentTaskId: str(t.parentTaskId, 80), title: str(t.title, 160), mode: str(t.mode, 40),
-    state: str(t.state, 30) || 'unknown', detail: str(t.detail, 400),
+    state: str(t.state, 30) || 'unknown', detail: whole(t.detail),
     stateSince: since === null ? now : since + off, localSince: since, lastActivityAt: act === null ? now : act + off,
     costUsd: num(t.costUsd), source: str(t.source, 10), isSubtask: t.isSubtask === true,
     alertAfter: alertAfter === null ? null : alertAfter + off, inactive: t.inactive === true,
@@ -27,7 +28,7 @@ function normTask(t, offset, now) {
 function normWindow(w, offset, now) {
   const tasks = (Array.isArray(w.tasks) ? w.tasks : []).filter((t) => t && typeof t.taskId === 'string').slice(0, MAX_TASKS_PER_WINDOW);
   return {
-    windowId: str(w.windowId, 80), workspace: str(w.workspace, 300), rooVersion: str(w.rooVersion, 30), source: str(w.source, 10),
+    windowId: str(w.windowId, 80), workspace: whole(w.workspace), rooVersion: str(w.rooVersion, 30), source: str(w.source, 10),
     zooHubVersion: str(w.zooHubVersion, 30), stale: w.stale === true, updatedAt: now, tasks: tasks.map((t) => normTask(t, offset, now)),
   };
 }
@@ -36,17 +37,19 @@ function tasksOf(m) {
   for (const w of m.windows.values()) for (const t of w.tasks) map.set(`${w.windowId}|${t.taskId}`, { t, w });
   return map;
 }
-function diff(m, before, after, firstSync) {
+function diff(m, before, after, firstSync, initialWindows = null) {
   const out = [];
   for (const [key, { t, w }] of after) {
     if (w.stale) continue; // Last known reports aren't current.
     const prev = before.get(key);
     if (!prev || prev.t.state !== t.state) {
-      out.push({ kind: 'task', machineId: m.machineId, label: m.label, wslDistro: m.wslDistro, windowId: w.windowId, workspace: w.workspace, task: t, from: prev ? prev.t.state : null, initial: !prev && firstSync });
+      const initial = !prev && firstSync && (!initialWindows || initialWindows.has(w.windowId));
+      out.push({ kind: 'task', machineId: m.machineId, label: m.label, wslDistro: m.wslDistro, windowId: w.windowId, workspace: w.workspace, task: t, from: prev ? prev.t.state : null, initial });
     }
   }
   return out;
 }
+const liveCount = (m) => [...m.windows.values()].filter((w) => w.source !== 'disk').length;
 
 /** Hub state (machines → windows → tasks) uses messages and clock readings; no I/O. */
 class HubModel {
@@ -58,7 +61,7 @@ class HubModel {
   get(id) {
     let m = this.machines.get(id);
     if (!m) {
-      m = { machineId: id, label: null, host: null, beaconVersion: null, wslDistro: null, heartbeatMs: DEFAULT_HEARTBEAT_MS, status: 'offline', lastSeen: 0, offlineSince: null, synced: false, windows: new Map() };
+      m = { machineId: id, label: null, host: null, beaconVersion: null, wslDistro: null, heartbeatMs: DEFAULT_HEARTBEAT_MS, status: 'offline', lastSeen: 0, offlineSince: null, synced: false, windows: new Map(), omittedFolders: 0 };
       this.machines.set(id, m);
     }
     return m;
@@ -82,24 +85,40 @@ class HubModel {
     return this.seen(m, now);
   }
   heartbeat(id, now) { return this.seen(this.get(id), now); }
-  sync(id, windows, offset, now) {
+  /**
+   * windowIds lists every window the uplink holds (absent: the ids in `windows`). Stored windows not listed are
+   * removed; listed ones not in the message keep their stored state until their own `window` arrives.
+   */
+  sync(id, windows, offset, now, windowIds, omitted) {
     const m = this.get(id);
     const before = tasksOf(m);
-    m.windows = new Map();
-    for (const w of (Array.isArray(windows) ? windows : []).slice(0, MAX_WINDOWS_PER_MACHINE)) {
-      if (w && typeof w.windowId === 'string') m.windows.set(w.windowId, normWindow(w, offset, now));
+    const list = (Array.isArray(windows) ? windows : []).filter((w) => w && typeof w.windowId === 'string');
+    const ids = new Set(Array.isArray(windowIds) ? windowIds.filter((x) => typeof x === 'string') : list.map((w) => w.windowId));
+    const next = new Map();
+    for (const [wid, w] of m.windows) if (ids.has(wid)) next.set(wid, w);
+    m.windows = next;
+    for (const w of list) {
+      if (!m.windows.has(w.windowId) && w.source !== 'disk' && liveCount(m) >= MAX_WINDOWS_PER_MACHINE) continue;
+      m.windows.set(w.windowId, normWindow(w, offset, now));
     }
+    if (typeof omitted === 'number') m.omittedFolders = omitted;
     const first = !m.synced;
     m.synced = true;
-    return [...this.seen(m, now), ...diff(m, before, tasksOf(m), first)];
+    return [...this.seen(m, now), ...diff(m, before, tasksOf(m), first, first ? new Set(list.map((w) => w.windowId)) : null)];
   }
   window(id, w, offset, now) {
     if (!w || typeof w.windowId !== 'string') return [];
     const m = this.get(id);
     const before = tasksOf(m);
-    if (!m.windows.has(w.windowId) && m.windows.size >= MAX_WINDOWS_PER_MACHINE) return this.seen(m, now);
+    // The uplink bounds saved-folder groups; the hub caps live windows only.
+    if (!m.windows.has(w.windowId) && w.source !== 'disk' && liveCount(m) >= MAX_WINDOWS_PER_MACHINE) return this.seen(m, now);
     m.windows.set(w.windowId, normWindow(w, offset, now));
     return [...this.seen(m, now), ...diff(m, before, tasksOf(m), false)];
+  }
+  omitted(id, count, now) {
+    const m = this.get(id);
+    m.omittedFolders = num(count) || 0;
+    return this.seen(m, now);
   }
   windowGone(id, windowId, now) {
     const m = this.machines.get(id);
@@ -157,7 +176,7 @@ class HubModel {
     return [...this.machines.values()].map((m) => ({
       machineId: m.machineId, label: m.label, host: m.host, beaconVersion: m.beaconVersion, wslDistro: m.wslDistro,
       heartbeatMs: m.heartbeatMs, status: m.status, online: m.status !== 'offline', lastSeen: m.lastSeen,
-      offlineSince: m.offlineSince, windows: [...m.windows.values()],
+      offlineSince: m.offlineSince, omittedFolders: m.omittedFolders, windows: [...m.windows.values()],
     }));
   }
 }

@@ -42,6 +42,7 @@ test('delegation: parent waits on its subtask, child nested and silent; a genuin
     assert.equal(w.tasks.get('P').state, 'running', 'prior state kept while the abort is held');
     await until(() => w.tasks.get('P').state === 'waiting_subtask', 2000, 'parent waiting');
     assert.equal(w.tasks.get('C').parentTaskId, 'P');
+    assert.deepEqual(w.snapshot().map((t) => t.taskId), ['P', 'C'], 'the task stack, root first');
     api.emit('taskCompleted', 'C', { totalCost: 0.1 }, {}, { isSubtask: true });
     const snap = w.snapshot().find((t) => t.taskId === 'C');
     assert.equal(snap.isSubtask, true); assert.equal(snap.state, 'done');
@@ -219,8 +220,8 @@ test('saved follow-up delivery uses scanner deadlines and drops an answer receiv
       host.on('notify', (items) => notices.push(...items));
       const now = Date.now();
       const pending = followup(now - 500);
-      writeTask(dir, 'waiting', [pending], {});
-      writeTask(dir, 'answered', [pending], {});
+      writeTask(dir, 'waiting', [pending], { workspace: '/waiting' });
+      writeTask(dir, 'answered', [pending], { workspace: '/answered' });
       await disk.fullScan();
       const { t, firstSeen } = disk.tasks.get('waiting');
       const deadline = t.alertAfter;
@@ -232,7 +233,7 @@ test('saved follow-up delivery uses scanner deadlines and drops an answer receiv
       const answerDeadline = disk.tasks.get('answered').t.alertAfter;
       host.releaseDue(Math.min(deadline, answerDeadline) - 1);
       assert.deepEqual(notices, []);
-      writeTask(dir, 'answered', [{ ...pending, isAnswered: true }], {});
+      writeTask(dir, 'answered', [{ ...pending, isAnswered: true }], { workspace: '/answered' });
       await disk.load('answered', true);
       assert.notEqual(disk.tasks.get('answered').t.state, 'needs_answer');
       host.onTransitions(host.model.sync('A', disk.windows(() => false), 0, now));
@@ -261,7 +262,7 @@ test('unreadable Roo task store retains saved tasks and logs errors without repe
   const taskIds = () => disk.windows(() => false).flatMap(({ tasks }) => tasks.map(({ taskId }) => taskId)).sort();
   try {
     const messages = [{ ts: Date.now(), type: 'say', say: 'text', text: 'Saved task' }];
-    writeTask(dir, 'cached', messages, {});
+    writeTask(dir, 'cached', messages, { workspace: '/cached' });
     await disk.fullScan();
     assert.deepStrictEqual(taskIds(), ['cached']);
 
@@ -271,7 +272,7 @@ test('unreadable Roo task store retains saved tasks and logs errors without repe
     assert.deepStrictEqual(warnings, [warning(accessDenied)]);
     assert.deepStrictEqual(taskIds(), ['cached']);
 
-    writeTask(dir, 'recovered', messages, {});
+    writeTask(dir, 'recovered', messages, { workspace: '/recovered' });
     fs.promises.readdir = readdir;
     await disk.fullScan();
     assert.deepStrictEqual(taskIds(), ['cached', 'recovered']);
@@ -415,7 +416,7 @@ test('schema: a client marks a schema 1 hub incompatible (welcome without a matc
     link.start(); viewer.start();
     await until(() => link.state === 'incompatible', 3000, 'uplink incompatible');
     await until(() => viewer.role === 'incompatible', 3000, 'viewer incompatible');
-    assert.match(link.lastError, /schema 1.*Zoo Hub 0\.2\.0 uses schema 2/);
+    assert.match(link.lastError, /schema 1.*Zoo Hub 0\.2\.0 uses schema 3/);
     assert.equal(viewer.viewerState, null, 'state before a matching welcome is not used');
   } finally { link.stop(); viewer.stop(); server.close(); }
 });

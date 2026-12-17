@@ -4,12 +4,29 @@ const { performance } = require('perf_hooks');
 const fs = require('fs');
 const crypto = require('crypto');
 const { EventEmitter } = require('events');
-const { SCHEMA, ndjson, median, pushCapped } = require('./protocol');
+const { SCHEMA, MAX_LINE, LOCAL_MAX_LINE, ndjson, fitWindow, median, pushCapped } = require('./protocol');
+const { ATTENTION, reportSignature } = require('./state');
 
 const INCOMPATIBLE_RETRY_MS = 5 * 60000;
 const DEFAULT_HEARTBEAT_MS = 15000;
 const MAX_HEARTBEAT_MS = 300000;
 const STALE_INTERVALS = 3;
+const MAX_SAVED_FOLDERS = 30;
+const SYNC_ENVELOPE_BYTES = 1024;
+
+/** Windows that fit one machineSync, in list order; the rest go as their own `window` messages. */
+function splitSync(windows) {
+  const inline = []; const rest = [];
+  let size = SYNC_ENVELOPE_BYTES + Buffer.byteLength(JSON.stringify(windows.map((w) => w.windowId)));
+  for (const w of windows) {
+    const bytes = Buffer.byteLength(JSON.stringify(w)) + 1;
+    if (!rest.length && size + bytes <= MAX_LINE) { inline.push(w); size += bytes; } else rest.push(w);
+  }
+  return { inline, rest };
+}
+const attentionIds = (w) => (w ? w.tasks.filter((t) => ATTENTION.has(t.state)).map((t) => `${t.taskId}:${t.state}`).sort().join() : '');
+const groupSignature = (w) => JSON.stringify([w.workspace, w.tasks.map(reportSignature)]);
+const folderKey = (ws) => (ws || '').toLowerCase();
 
 function tryDirect(port, timeoutMs) {
   return new Promise((resolve) => {
@@ -36,6 +53,7 @@ class HubLink extends EventEmitter {
   constructor(o) {
     super();
     this.log = o.log; this.identity = o.identity; this.getWindows = o.getWindows; this.port = o.port;
+    this.getOmitted = o.getOmitted || (() => 0);
     this.useTunnel = o.useTunnel !== false; this.tokenSource = o.tokenSource; this.tunnelLabel = o.tunnelLabel;
     this.heartbeatMs = o.heartbeatMs || 15000; this.version = o.version; this.connectTimeoutMs = o.connectTimeoutMs || 45000;
     this.wslDistro = typeof o.wslDistro === 'string' ? o.wslDistro : null; this.relayOnly = this.wslDistro !== null;
@@ -125,7 +143,11 @@ class HubLink extends EventEmitter {
           this.via = via; this.connectedAt = Date.now(); this.write = write;
           this.setState('connected', null);
           this.log.info(`connected to the hub ${via === 'direct' ? 'on this machine' : 'through the dev tunnel'}`);
-          write({ type: 'machineSync', windows: this.getWindows(), clockOffsetMs: median(this.offsets) });
+          const all = this.getWindows();
+          const { inline, rest } = splitSync(all);
+          const clockOffsetMs = median(this.offsets);
+          write({ type: 'machineSync', windows: inline, windowIds: all.map((w) => w.windowId), omitted: this.getOmitted(), clockOffsetMs });
+          for (const w of rest) write({ ...w, type: 'window', clockOffsetMs });
         } else if (m.type === 'pong') {
           lastPong = Date.now();
           const t0 = pending.get(m.id);
@@ -137,7 +159,7 @@ class HubLink extends EventEmitter {
           }
         }
       }, (e) => this.log.warn(`bad message from the hub: ${e.message}`));
-      const hello = { type: 'hello', role: 'uplink', schema: SCHEMA, machineId: this.identity.machineId, machineLabel: this.identity.machineLabel, host: this.identity.host, beaconVersion: this.version, heartbeatMs: this.heartbeatMs };
+      const hello = { type: 'hello', role: 'uplink', schema: SCHEMA, via, machineId: this.identity.machineId, machineLabel: this.identity.machineLabel, host: this.identity.host, beaconVersion: this.version, heartbeatMs: this.heartbeatMs };
       if (this.wslDistro !== null) hello.wslDistro = this.wslDistro;
       write(hello);
       welcomeTimer = setTimeout(() => {
@@ -159,6 +181,7 @@ class HubLink extends EventEmitter {
 
   sendWindow(w) { if (this.write) this.write({ ...w, type: 'window', clockOffsetMs: median(this.offsets) }); }
   sendGone(windowId) { if (this.write) this.write({ type: 'windowGone', windowId }); }
+  sendOmitted(omitted) { if (this.write) this.write({ type: 'diskOmitted', omitted }); }
 }
 
 /**
@@ -174,6 +197,8 @@ class MachineLink extends EventEmitter {
     this.windows = new Map(); this.hub = null; this.retryTimer = null; this.members = new Set(); this.warmTimer = null;
     this.diskDir = o.diskDir || null; this.disk = null; this.diskJson = new Map(); this.diskTimer = null;
     this.diskOptions = o.diskOptions || null;
+    this.folderIntervalMs = o.folderIntervalMs === undefined ? 10000 : o.folderIntervalMs;
+    this.pacing = new Map(); this.omitted = 0; this.ownTooLarge = false;
     this.minHeartbeatMs = o.minHeartbeatMs === undefined ? 5000 : o.minHeartbeatMs;
     this.aliveTimer = null; this.staleTimer = null; this.checkIns = new Map();
   }
@@ -234,10 +259,11 @@ class MachineLink extends EventEmitter {
   becomeLeader(server) {
     if (this.stopped) { server.close(); return; }
     this.server = server; this.role = 'uplink'; this.windows = new Map();
-    const own = this.getOwnWindow();
+    const raw = this.getOwnWindow();
+    const own = raw && fitWindow(raw);
     if (own) this.windows.set(own.windowId, own);
     this.log.info('machine uplink: this window carries this machine\'s connection to the hub');
-    this.hub = new HubLink({ ...this.hubOptions, log: this.log, identity: this.identity, getWindows: () => [...this.windows.values()] });
+    this.hub = new HubLink({ ...this.hubOptions, log: this.log, identity: this.identity, getWindows: () => [...this.windows.values()], getOmitted: () => this.omitted });
     this.hub.on('status', () => this.emit('status'));
     this.hub.start();
     if (this.diskDir) this.startDisk();
@@ -267,25 +293,58 @@ class MachineLink extends EventEmitter {
     this.diskTimer = setTimeout(() => { this.diskTimer = null; this.refreshDisk(); }, 1000);
   }
 
-  /** Publish tasks found only in Roo's saved files (not reported live by any window on this machine). */
+  /**
+   * Publish saved-file task stacks for folders with no live Roo window (one reporting a Roo version), at most
+   * MAX_SAVED_FOLDERS, newest first. Groups beyond that, or too large to send, are counted as omitted.
+   */
   refreshDisk() {
     if (!this.disk || this.role !== 'uplink') return;
-    const known = new Set();
-    for (const w of this.windows.values()) if (w.source !== 'disk') for (const t of w.tasks || []) known.add(t.taskId);
-    const wins = this.disk.windows((id) => known.has(id));
-    const ids = new Set(wins.map((w) => w.windowId));
-    for (const w of wins) {
-      const json = JSON.stringify(w);
-      if (this.diskJson.get(w.windowId) === json) continue;
-      this.diskJson.set(w.windowId, json);
-      this.windows.set(w.windowId, w);
-      if (this.hub) this.hub.sendWindow(w);
+    const known = new Set(); const liveFolders = new Set();
+    for (const w of this.windows.values()) {
+      if (w.source === 'disk') continue;
+      for (const t of w.tasks || []) known.add(t.taskId);
+      if (w.rooVersion) liveFolders.add(folderKey(w.workspace));
+    }
+    const groups = this.disk.windows((id) => known.has(id)).filter((w) => !liveFolders.has(folderKey(w.workspace)));
+    let omitted = Math.max(0, groups.length - MAX_SAVED_FOLDERS);
+    const ids = new Set();
+    for (const group of groups.slice(0, MAX_SAVED_FOLDERS)) {
+      const fitted = fitWindow(group);
+      if (!fitted) { omitted++; continue; }
+      ids.add(fitted.windowId);
+      const signature = groupSignature(fitted);
+      if (this.diskJson.get(fitted.windowId) === signature) continue;
+      this.diskJson.set(fitted.windowId, signature);
+      this.sendPaced(fitted);
     }
     for (const id of [...this.diskJson.keys()]) {
       if (ids.has(id)) continue;
       this.diskJson.delete(id); this.windows.delete(id);
+      const pace = this.pacing.get(id);
+      if (pace) clearTimeout(pace.timer);
+      this.pacing.delete(id);
       if (this.hub) this.hub.sendGone(id);
     }
+    if (omitted !== this.omitted) { this.omitted = omitted; if (this.hub) this.hub.sendOmitted(omitted); }
+  }
+
+  /**
+   * Per saved folder: the first change goes at once; later ones within folderIntervalMs merge and go when it ends.
+   * A change into or out of an attention state goes at once and restarts the interval.
+   */
+  sendPaced(w, now = Date.now()) {
+    const pace = this.pacing.get(w.windowId) || { lastSentAt: -Infinity, timer: null, sent: null };
+    this.pacing.set(w.windowId, pace);
+    const flush = () => {
+      clearTimeout(pace.timer); pace.timer = null;
+      const latest = this.windows.get(w.windowId);
+      if (!latest || latest.source !== 'disk') return;
+      pace.lastSentAt = Date.now(); pace.sent = latest;
+      if (this.hub) this.hub.sendWindow(latest);
+    };
+    this.windows.set(w.windowId, w);
+    if (attentionIds(pace.sent) !== attentionIds(w) || now - pace.lastSentAt >= this.folderIntervalMs) { flush(); return; }
+    if (!pace.timer) pace.timer = setTimeout(flush, pace.lastSentAt + this.folderIntervalMs - now);
   }
 
   onMember(sock) {
@@ -299,6 +358,7 @@ class MachineLink extends EventEmitter {
         checkIn.intervalMs = Math.min(MAX_HEARTBEAT_MS, Math.max(this.minHeartbeatMs, hb));
       }
       if (checkIn.lastAt !== null || m.type === 'alive') checkIn.lastAt = performance.now();
+      // Members fit their own windows; forward them as received.
       if (m.type === 'window' && typeof m.windowId === 'string') {
         const { type, clockOffsetMs, stale, ...w } = m; // eslint-disable-line no-unused-vars
         checkIn.windowId = w.windowId; this.windows.set(w.windowId, w);
@@ -308,7 +368,7 @@ class MachineLink extends EventEmitter {
         const w = checkIn.windowId && this.windows.get(checkIn.windowId);
         if (w && w.stale) { delete w.stale; if (this.hub) this.hub.sendWindow(w); }
       }
-    });
+    }, undefined, LOCAL_MAX_LINE);
     sock.on('close', () => {
       this.members.delete(sock); this.checkIns.delete(sock);
       const wid = checkIn.windowId;
@@ -318,8 +378,15 @@ class MachineLink extends EventEmitter {
   }
 
   publishOwn() {
-    const own = this.getOwnWindow();
-    if (!own) return;
+    const raw = this.getOwnWindow();
+    if (!raw) return;
+    const own = fitWindow(raw);
+    if (!own) {
+      if (!this.ownTooLarge) this.log.warn('this window\'s report is too large to send even without its commands; not sent');
+      this.ownTooLarge = true;
+      return;
+    }
+    this.ownTooLarge = false;
     if (this.role === 'uplink') { this.windows.set(own.windowId, own); if (this.hub) this.hub.sendWindow(own); this.scheduleDisk(); }
     else if (this.role === 'member' && this.memberWrite) this.memberWrite({ type: 'window', ...own });
   }
@@ -327,6 +394,7 @@ class MachineLink extends EventEmitter {
   stop() {
     this.stopped = true;
     clearTimeout(this.retryTimer); clearInterval(this.warmTimer); clearTimeout(this.diskTimer);
+    for (const pace of this.pacing.values()) clearTimeout(pace.timer);
     clearInterval(this.aliveTimer); clearInterval(this.staleTimer);
     if (this.disk) this.disk.stop();
     if (this.hub) this.hub.stop();
@@ -338,4 +406,4 @@ class MachineLink extends EventEmitter {
   }
 }
 
-module.exports = { MachineLink, HubLink, tryDirect, withTimeout };
+module.exports = { MachineLink, HubLink, tryDirect, withTimeout, splitSync };

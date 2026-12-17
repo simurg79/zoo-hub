@@ -2,11 +2,15 @@
 const os = require('os');
 const path = require('path');
 
-const SCHEMA = 2;
+const SCHEMA = 3;
 const DEFAULT_HUB_PORT = 47116;
 const DEFAULT_TUNNEL_LABEL = 'zoohub-ext';
 const DEVTUNNELS_RESOURCE = '46da2f7e-b5ef-422a-88d4-2a7f9de6a0b2';
-const MAX_LINE = 1024 * 1024;
+const MAX_LINE = 1024 * 1024;           // any link that may cross the relay
+const LOCAL_MAX_LINE = 8 * 1024 * 1024; // local-only links
+const TOO_LONG = '(command too long to send)';
+const SHORT_DETAIL = 300;
+const ENVELOPE_BYTES = 256;
 
 function safeUser() {
   let u = 'user';
@@ -23,13 +27,14 @@ function localEndpoint(name) {
 /**
  * Newline-delimited JSON over a stream. onMessage(obj, bytes) runs once per line.
  * Returns a writer that sends one object and returns the bytes written (0 when the stream is gone).
+ * maxLine is compared with string length; senders measure UTF-8 bytes, which are never fewer.
  */
-function ndjson(stream, onMessage, onError) {
+function ndjson(stream, onMessage, onError, maxLine = MAX_LINE) {
   let buf = '';
   if (typeof stream.setEncoding === 'function') stream.setEncoding('utf8');
   stream.on('data', (chunk) => {
     buf += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-    if (buf.length > MAX_LINE && buf.indexOf('\n') < 0) { buf = ''; stream.destroy(new Error('message too large')); return; }
+    if (buf.length > maxLine && buf.indexOf('\n') < 0) { buf = ''; stream.destroy(new Error('message too large')); return; }
     let i;
     while ((i = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, i);
@@ -48,8 +53,31 @@ function ndjson(stream, onMessage, onError) {
   };
 }
 
+const byteSize = (obj) => Buffer.byteLength(JSON.stringify(obj));
+
+/**
+ * The window as one message within MAX_LINE, or null if it cannot fit. Only command details exceed
+ * SHORT_DETAIL; they are replaced, largest first, by TOO_LONG. Nothing is cut mid-text.
+ */
+function fitWindow(w) {
+  const budget = MAX_LINE - ENVELOPE_BYTES;
+  if (byteSize(w) <= budget) return w;
+  const tasks = (w.tasks || []).map((t) => ({ ...t }));
+  const fitted = { ...w, tasks };
+  const long = tasks.filter((t) => typeof t.detail === 'string' && t.detail.length > SHORT_DETAIL)
+    .sort((a, b) => b.detail.length - a.detail.length);
+  for (const t of long) {
+    t.detail = TOO_LONG;
+    if (byteSize(fitted) <= budget) return fitted;
+  }
+  return null;
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function median(arr) { if (!arr.length) return null; const s = [...arr].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; }
 function pushCapped(arr, v, cap) { arr.push(v); if (arr.length > cap) arr.shift(); }
 
-module.exports = { SCHEMA, DEFAULT_HUB_PORT, DEFAULT_TUNNEL_LABEL, DEVTUNNELS_RESOURCE, localEndpoint, ndjson, sleep, median, pushCapped };
+module.exports = {
+  SCHEMA, DEFAULT_HUB_PORT, DEFAULT_TUNNEL_LABEL, DEVTUNNELS_RESOURCE, MAX_LINE, LOCAL_MAX_LINE, TOO_LONG,
+  localEndpoint, ndjson, fitWindow, sleep, median, pushCapped,
+};

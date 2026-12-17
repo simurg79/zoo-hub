@@ -17,7 +17,7 @@ const NON_BLOCKING_ASKS = new Set(['command_output']);
 const ATTENTION = new Set([State.NeedsAnswer, State.NeedsApproval, State.Stuck]);
 // Used when Roo's debounced lifecycle event fires but we never saw the ask message.
 const EVENT_FALLBACK = { taskInteractive: State.NeedsApproval, taskIdle: State.Done, taskResumable: State.Interrupted };
-const RUNNING_EVENTS = new Set(['taskCreated', 'taskStarted', 'taskActive', 'taskUnpaused', 'taskAskResponded', 'taskDelegationResumed']);
+const RUNNING_EVENTS = new Set(['taskCreated', 'taskStarted', 'taskActive', 'taskUnpaused', 'taskAskResponded']);
 
 function classifyAsk(ask) {
   if (!ask || NON_BLOCKING_ASKS.has(ask)) return null;
@@ -49,7 +49,15 @@ function askDetail(m) {
       }
     } catch { /* plain text */ }
   }
-  return String(text).trim().slice(0, 300) || null;
+  // Commands are sent whole; the message fitter replaces one that cannot fit.
+  const trimmed = String(text).trim();
+  return (m.ask === 'command' ? trimmed : trimmed.slice(0, 300)) || null;
+}
+
+/** What a saved task report changes on: not activity time or cost, and stateSince only while it identifies an ask. */
+function reportSignature(t) {
+  const { lastActivityAt, costUsd, stateSince, ...rest } = t; // eslint-disable-line no-unused-vars
+  return JSON.stringify(ATTENTION.has(t.state) ? { ...rest, stateSince } : rest);
 }
 
 function setState(task, state, now, detail) {
@@ -160,8 +168,8 @@ function completionSummary(msgs) {
 }
 
 /**
- * State of a task from its saved files when Roo's live events are not available (Roo editor tabs, windows without
- * Zoo Hub). Uses Roo's own records (v3.53 source): history status active|completed|delegated and awaitingChildId;
+ * State of a task from its saved files when Roo's live events are not available (folders with no live Roo window).
+ * Uses Roo's own records (v3.53 source): history status active|completed|delegated and awaitingChildId;
  * followup and tool asks get isAnswered=true when answered or auto-approved (Task.ts handleWebviewAskResponse);
  * a finished subtask ends with a finishTask tool ask; a parent creating a subtask asks for the newTask tool.
  * recheckAt: when the result can change with time alone (ask grace period, running window).
@@ -205,4 +213,4 @@ function mergeReports(a, b) {
   return (b.stateSince || 0) > (a.stateSince || 0) ? b : a;
 }
 
-module.exports = { State, ATTENTION, classifyAsk, newTask, askDetail, applyEvent, stateFromMessages, savedState, mergeReports, cleanTitle, followupDelayMs, hasSuggestion };
+module.exports = { State, ATTENTION, RUNNING_EVENTS, classifyAsk, newTask, askDetail, applyEvent, stateFromMessages, savedState, mergeReports, cleanTitle, followupDelayMs, hasSuggestion, reportSignature };
