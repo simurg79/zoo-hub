@@ -20,6 +20,12 @@ const needs = (n) => `${n} need${n === 1 ? 's' : ''} you`;
 function buildTree(state, aliases, now = Date.now()) {
   if (!state) return [infoNode('Starting the hub…', 'loading~spin', 'info:start')];
   if (state.incompatible) return [infoNode(`Incompatible hub version: ${oneLine(state.incompatible, 140)}; update Zoo Hub in every window`, 'warning', 'info:incompatible')];
+  if (state.tunnel && state.tunnel.state === 'owned-elsewhere') {
+    const node = infoNode(ownerText(state.tunnel), 'debug-disconnect', 'info:owned-elsewhere');
+    node.item.tooltip = 'Run "Zoo Hub: Take over the hub" to host it on this computer instead.';
+    node.item.command = { command: 'zooHub.takeOverHub', title: 'Take over the hub' };
+    return [node];
+  }
   const out = [];
   if (state.hubDisconnected) out.push(infoNode('Hub disconnected: machine status is paused until the hub can check again', 'debug-disconnect', 'info:hub-disconnected'));
   const t = state.tunnel || {};
@@ -41,18 +47,20 @@ function machineNode(m, aliases, now) {
   const item = new vscode.TreeItem(name, vscode.TreeItemCollapsibleState.Expanded);
   const visible = m.windows.filter(shown);
   const nWin = visible.length;
-  const wsl = typeof m.wslDistro === 'string' ? `WSL${m.wslDistro ? ` ${m.wslDistro}` : ''} · ` : '';
+  const wsl = (typeof m.wslDistro === 'string' ? `WSL${m.wslDistro ? ` ${m.wslDistro}` : ''} · ` : '') + (m.signInNeeded ? 'sign-in needed · ' : '');
   const late = m.online && m.status === 'late' ? 'late · ' : '';
   const omitted = m.omittedFolders ? ` · ${m.omittedFolders} saved folder${m.omittedFolders === 1 ? '' : 's'} not shown` : '';
   item.description = wsl + (m.online
     ? `${late}${nWin} window${nWin === 1 ? '' : 's'}${attn ? ` · ${needs(attn)}` : ''}${omitted}`
     : `offline ${fmtAge(now - (m.offlineSince || m.lastSeen))}${attn ? ` · ${needs(attn)}` : ''}${omitted}`);
-  item.iconPath = !m.online ? icon('debug-disconnect', 'disabledForeground') : late ? icon('watch', 'charts.orange') : attn ? icon('bell-dot', 'charts.yellow') : icon('vm-active', 'charts.green');
+  item.iconPath = !m.online ? icon('debug-disconnect', 'disabledForeground') : m.signInNeeded ? icon('key', 'charts.orange') : late ? icon('watch', 'charts.orange') : attn ? icon('bell-dot', 'charts.yellow') : icon('vm-active', 'charts.green');
   item.contextValue = m.online ? 'machine' : 'machine-offline';
   item.id = `m:${m.machineId}`;
   const tip = new vscode.MarkdownString();
   const statusLine = !m.online ? 'Offline: tasks show their last known state' : late ? 'Late: missed check-ins, may reconnect' : 'Online';
-  tip.appendMarkdown(`**${name}**${wsl ? `  \n${wsl.slice(0, -3)}` : ''}  \nComputer: \`${m.host || '?'}\`  \nZoo Hub ${m.beaconVersion || '?'}  \n${statusLine} · last heard ${fmtAge(now - m.lastSeen)}`);
+  const wslLine = typeof m.wslDistro === 'string' ? `  \nWSL${m.wslDistro ? ` ${m.wslDistro}` : ''}` : '';
+  const signInLine = m.signInNeeded ? '  \nSign-in needed: run *Zoo Hub: Sign in with your Microsoft account* or `az login` on that machine' : '';
+  tip.appendMarkdown(`**${name}**${wslLine}  \nComputer: \`${m.host || '?'}\`  \nZoo Hub ${m.beaconVersion || '?'}  \n${statusLine} · last heard ${fmtAge(now - m.lastSeen)}${signInLine}`);
   item.tooltip = tip;
   const windows = visible.sort((a, b) => baseName(a.workspace).localeCompare(baseName(b.workspace)));
   const children = windows.map((w) => windowNode(m, w, now));
@@ -117,8 +125,11 @@ function taskDocument(d) {
     d.detail || '(no detail)', ''].join('\n');
 }
 
+const ownerText = (tunnel) => `Hub runs on ${tunnel.owner || 'another computer'}: this computer is not hosting`;
+
 function statusText(state) {
   if (!state) return { text: '$(loading~spin) Zoo Hub', tooltip: 'Zoo Hub is starting', attn: 0 };
+  if (state.tunnel && state.tunnel.state === 'owned-elsewhere') return { text: `$(debug-disconnect) ${ownerText(state.tunnel)}`, tooltip: `Zoo Hub: ${ownerText(state.tunnel)}`, attn: 0 };
   if (state.incompatible) return { text: '$(warning) Zoo Hub', tooltip: `Zoo Hub: incompatible hub version (${oneLine(state.incompatible, 120)})`, attn: 0 };
   let attn = 0; let offline = 0;
   const machines = state.machines || [];
@@ -133,6 +144,22 @@ function statusText(state) {
   return { text, tooltip, attn };
 }
 
+const LINK_TEXT = {
+  connected: ['$(check) Zoo Hub', 'connected'],
+  waiting: ['$(sync~spin) Zoo Hub: waiting', 'waiting for the hub'],
+  signin: ['$(key) Zoo Hub: sign in', 'sign-in needed'],
+  incompatible: ['$(warning) Zoo Hub: incompatible', 'incompatible with the hub'],
+};
+/** Machine status item: `connecting`/`waiting`/unknown show waiting; sign-in needed clicks through to sign in. */
+function machineStatusText(link, rooFound) {
+  const shown = link && LINK_TEXT[link.state] ? link.state : 'waiting';
+  const [text, label] = LINK_TEXT[shown];
+  const lines = [`Zoo Hub: this machine is ${label}`];
+  if (link && link.detail && shown !== 'connected') lines.push(link.detail);
+  if (!rooFound) lines.push('Roo Code not found in this window');
+  return { text, tooltip: lines.join('\n'), command: shown === 'signin' ? 'zooHub.signIn' : 'zooHub.status' };
+}
+
 class HubTree {
   constructor() {
     this.emitter = new vscode.EventEmitter();
@@ -145,4 +172,4 @@ class HubTree {
   dispose() { this.emitter.dispose(); }
 }
 
-module.exports = { HubTree, buildTree, statusText, labelOf, taskDocument };
+module.exports = { HubTree, buildTree, statusText, machineStatusText, labelOf, taskDocument };

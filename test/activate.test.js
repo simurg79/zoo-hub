@@ -73,7 +73,7 @@ test('activate(): beacon reports live Roo tasks and saved-file tasks; on Windows
     assert.match(detailText, /Task: Investigate checkpoint stall/);
     assert.match(detailText, /State: Needs approval/);
     assert.match(detailText, /pg_ctl restart/);
-    const sb = vscode.__state.statusItems[vscode.__state.statusItems.length - 1];
+    const sb = vscode.__state.statusItems.filter((item) => item.command === 'zooHub.tasks.focus').pop();
     await until(() => /bell-dot\) 1/.test(sb.text), 3000, 'status bar attention count');
     await until(() => toasts.length >= 1, 3000, 'host toast');
     await new Promise((r) => setTimeout(r, 300));
@@ -205,15 +205,17 @@ test('activate(): configured label wins and a cleared label uses the hostname, n
   }
 });
 
-test('activate(): unsupported remote windows log, start nothing, and only Show log works', async () => {
+test('activate(): unsupported remote windows log, start nothing, show no status item, and only Show log works', async () => {
   for (const remote of ['ssh-remote', 'dev-container', 'tunnel', 'wsl']) {
     const { ctx } = setup();
+    vscode.__state.statusItems.length = 0;
     vscode.env.remoteName = remote;
     const ext = require('../src/extension');
     try {
       await ext.activate(ctx(vscode.ExtensionKind.UI));
       assert.equal(fs.existsSync(path.join(process.env.LOCALAPPDATA, 'ZooHub', 'machine-id')), false, `${remote}: nothing started`);
-      for (const id of ['zooHub.status', 'zooHub.enableHub', 'zooHub.signIn', 'zooHub.refresh']) {
+      assert.equal(vscode.__state.statusItems.length, 0, `${remote}: no status bar item in unsupported window`);
+      for (const id of ['zooHub.status', 'zooHub.enableHub', 'zooHub.takeOverHub', 'zooHub.signIn', 'zooHub.refresh']) {
         vscode.__state.messages.length = 0;
         await vscode.commands.executeCommand(id);
         assert.match(vscode.__state.messages[0][1], /not supported/, `${remote} ${id}`);
@@ -227,15 +229,19 @@ test('activate(): unsupported remote windows log, start nothing, and only Show l
   }
 });
 
-test('activate(): a WSL workspace-host window reports but refuses hub commands', async () => {
+test('activate(): a WSL workspace-host window shows the machine status item and refuses hub commands', async () => {
   const { ctx } = setup();
+  vscode.__state.statusItems.length = 0;
   vscode.env.remoteName = 'wsl';
   process.env.WSL_DISTRO_NAME = 'Ubuntu';
   const ext = require('../src/extension');
   try {
     await ext.activate(ctx(vscode.ExtensionKind.Workspace));
     await until(() => fs.existsSync(path.join(process.env.LOCALAPPDATA, 'ZooHub', 'machine-id')), 2000, 'beacon started');
-    for (const id of ['zooHub.enableHub', 'zooHub.disableHub', 'zooHub.refresh']) {
+    const machineItem = vscode.__state.statusItems.find((item) => item.visible && item.command === 'zooHub.status');
+    assert.ok(machineItem, 'machine status item visible in supported WSL window');
+    assert.match(machineItem.text, /Zoo Hub/);
+    for (const id of ['zooHub.enableHub', 'zooHub.disableHub', 'zooHub.takeOverHub', 'zooHub.refresh']) {
       vscode.__state.messages.length = 0;
       await vscode.commands.executeCommand(id);
       assert.equal(vscode.__state.messages[0][1], 'Zoo Hub: Run this from a Windows window on the hub computer.');
@@ -292,5 +298,161 @@ test('activate(): a silent Roo watcher carries apiSilent on the wire and reports
   } finally {
     ext.deactivate();
     RooWatcher.prototype.start = origStart;
+  }
+});
+
+test('activate(): supported window shows machine status item and zooHub.signIn calls MachineLink.retry() on success', async () => {
+  const { ctx } = setup();
+  vscode.__state.statusItems.length = 0;
+  const { MachineLink } = require('../src/uplink');
+  const origRetry = MachineLink.prototype.retry;
+  const origGetSession = vscode.authentication.getSession;
+  let retryCalls = 0;
+  MachineLink.prototype.retry = function () { retryCalls++; return origRetry.call(this); };
+  const ext = require('../src/extension');
+  try {
+    await ext.activate(ctx());
+    await until(() => vscode.__state.commands.has('zooHub.signIn'), 2000, 'commands registered');
+    const machineItem = vscode.__state.statusItems.find((item) => item.visible && (item.command === 'zooHub.status' || item.command === 'zooHub.signIn'));
+    assert.ok(machineItem, 'machine status item visible in supported window');
+    assert.match(machineItem.text, /Zoo Hub/);
+
+    vscode.authentication.getSession = () => Promise.resolve(undefined);
+    vscode.__state.messages.length = 0;
+    await vscode.commands.executeCommand('zooHub.signIn');
+    assert.equal(retryCalls, 0, 'cancelled sign-in does not wake uplink');
+    assert.ok(vscode.__state.messages.some(([, text]) => text === 'Zoo Hub: sign-in was cancelled.'));
+
+    vscode.authentication.getSession = () => Promise.resolve({ accessToken: 'test-token' });
+    vscode.__state.messages.length = 0;
+    await vscode.commands.executeCommand('zooHub.signIn');
+    assert.equal(retryCalls, 1, 'successful sign-in calls MachineLink.retry()');
+    assert.ok(vscode.__state.messages.some(([, text]) => text === 'Zoo Hub: signed in.'));
+  } finally {
+    ext.deactivate();
+    MachineLink.prototype.retry = origRetry;
+    vscode.authentication.getSession = origGetSession;
+  }
+});
+
+test('activate(): zooHub.takeOverHub enforces guards, modal confirmation, and error reporting', {
+  skip: !isWindows && 'the hub runs only in Windows windows',
+}, async () => {
+  const net = require('net');
+  const tunnel = require('../src/tunnel');
+  const { ndjson } = require('../src/protocol');
+  const { ctx } = setup();
+  delete process.env.ZOOHUB_NO_TUNNEL;
+  const origGetHeader = tunnel.TokenSource.prototype.getHeader;
+  const origWarn = vscode.window.showWarningMessage;
+  tunnel.TokenSource.prototype.getHeader = async () => 'Bearer test';
+
+  const relay = { tunnels: [], host: null, connectError: null, created: 0 };
+  const ownerServer = net.createServer((sock) => {
+    sock.on('error', () => {});
+    const write = ndjson(sock, (msg) => {
+      if (msg.role === 'probe') write({ type: 'hubInfo', owner: 'Hub-Owner' });
+      else if (msg.role === 'takeOver') { write({ type: 'tookOver' }); relay.host = null; }
+    });
+  });
+  const ownerPort = 46800 + Math.floor(Math.random() * 100);
+  await new Promise((resolve) => ownerServer.listen(ownerPort, '127.0.0.1', resolve));
+
+  class Mgmt {
+    async listTunnels() { return relay.tunnels.map((item) => ({ ...item })); }
+    async getTunnel(ref) { return relay.tunnels.find((item) => item.tunnelId === ref.tunnelId) || null; }
+    async createTunnel(item) { relay.tunnels.push({ ...item, tunnelId: `t${++relay.created}`, clusterId: 'c', created: new Date() }); }
+    async createTunnelPort(item, portDef) { relay.tunnels.find((x) => x.tunnelId === item.tunnelId).ports.push(portDef); }
+  }
+  class FakeHost {
+    connectionStatusChanged() {}
+    async connect(item) { relay.host = { tunnelId: item.tunnelId, port: vscode.__state.config['zooHub.hubPort'] }; }
+    dispose() {}
+  }
+  class FakeClient {
+    connectionStatusChanged() {}
+    async connect(item) {
+      if (relay.connectError) throw new Error(relay.connectError);
+      if (!relay.host || relay.host.tunnelId !== item.tunnelId) throw new Error('No hosts are currently accepting connections for the tunnel.');
+      this.target = relay.host.port;
+    }
+    async waitForForwardedPort() {}
+    connectToForwardedPort() {
+      return new Promise((resolve, reject) => { const sock = net.connect({ port: this.target, host: '127.0.0.1' }); sock.once('connect', () => resolve(sock)); sock.once('error', reject); });
+    }
+    dispose() {}
+  }
+  tunnel.setSdkForTests({
+    mgmt: { TunnelManagementHttpClient: Mgmt, ManagementApiVersions: { Version20230927preview: 'v' } },
+    contracts: { TunnelAccessScopes: { Host: 'host', Connect: 'connect' } },
+    conns: { TunnelRelayTunnelHost: FakeHost, TunnelRelayTunnelClient: FakeClient },
+  });
+
+  const ext = require('../src/extension');
+  const statusTextNow = async () => {
+    vscode.__state.messages.length = 0;
+    await vscode.commands.executeCommand('zooHub.status');
+    return vscode.__state.messages.map(([, text]) => text).join('\n');
+  };
+  const waitStatus = async (pattern, label) => {
+    const deadline = Date.now() + 3000;
+    let last = '';
+    while (Date.now() <= deadline) {
+      last = await statusTextNow();
+      if (pattern.test(last)) return last;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error(`timed out waiting for ${label}; last status: ${last}`);
+  };
+  try {
+    await ext.activate(ctx());
+    // 1. Hub not enabled: refuses with message and creates no flag file.
+    vscode.__state.messages.length = 0;
+    await vscode.commands.executeCommand('zooHub.takeOverHub');
+    assert.ok(vscode.__state.messages.some(([, text]) => text === 'Zoo Hub: enable the hub on this computer first'), JSON.stringify(vscode.__state.messages));
+    assert.equal(fs.existsSync(path.join(process.env.LOCALAPPDATA, 'ZooHub', 'hub.enabled')), false);
+
+    // 2. Already hosting: refuses with message and opens no modal.
+    await vscode.commands.executeCommand('zooHub.enableHub');
+    await waitStatus(/tunnel hosting/, 'hub hosting');
+    const modals = [];
+    vscode.window.showWarningMessage = (text, options, ...buttons) => { modals.push({ text, options, buttons }); return Promise.resolve(undefined); };
+    vscode.__state.messages.length = 0;
+    await vscode.commands.executeCommand('zooHub.takeOverHub');
+    assert.ok(vscode.__state.messages.some(([, text]) => text === 'Zoo Hub: this computer already hosts the hub'), JSON.stringify(vscode.__state.messages));
+    assert.equal(modals.length, 0, 'no modal when already hosting');
+    ext.deactivate();
+
+    // 3. Owned elsewhere: modal cancel changes nothing; relay error reports error; modal confirm takes over.
+    relay.host = { tunnelId: relay.tunnels[0].tunnelId, port: ownerPort };
+    await ext.activate(ctx());
+    await waitStatus(/tunnel owned-elsewhere \(hub runs on Hub-Owner\)/, 'owned elsewhere');
+
+    let nextChoice = undefined;
+    vscode.window.showWarningMessage = (text, options, ...buttons) => { modals.push({ text, options, buttons }); return Promise.resolve(nextChoice); };
+    await vscode.commands.executeCommand('zooHub.takeOverHub');
+    assert.equal(modals.length, 1);
+    assert.equal(modals[0].text, 'Take over the hub from Hub-Owner? Hub-Owner will stop hosting.');
+    assert.deepEqual(modals[0].options, { modal: true });
+    assert.deepEqual(modals[0].buttons, ['Take over']);
+    assert.match(await statusTextNow(), /tunnel owned-elsewhere/);
+
+    nextChoice = 'Take over';
+    relay.connectError = 'relay unreachable';
+    vscode.__state.messages.length = 0;
+    await vscode.commands.executeCommand('zooHub.takeOverHub');
+    assert.ok(vscode.__state.messages.some(([kind, text]) => kind === 'error' && /Zoo Hub: take over failed: relay unreachable/.test(text)), JSON.stringify(vscode.__state.messages));
+    assert.match(await statusTextNow(), /tunnel owned-elsewhere/);
+
+    relay.connectError = null;
+    await vscode.commands.executeCommand('zooHub.takeOverHub');
+    await waitStatus(/tunnel hosting/, 'hosting after takeover');
+  } finally {
+    ext.deactivate();
+    ownerServer.close();
+    tunnel.setSdkForTests(null);
+    tunnel.TokenSource.prototype.getHeader = origGetHeader;
+    vscode.window.showWarningMessage = origWarn;
+    process.env.ZOOHUB_NO_TUNNEL = '1';
   }
 });

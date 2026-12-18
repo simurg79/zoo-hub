@@ -9,14 +9,14 @@ const { RooWatcher, resolveRooTasksDir } = require('./roo');
 const { MachineLink } = require('./uplink');
 const { HubRole } = require('./hub');
 const { TokenSource } = require('./tunnel');
-const { HubTree, statusText, taskDocument } = require('./tree');
+const { HubTree, statusText, machineStatusText, taskDocument } = require('./tree');
 const toast = require('./toast');
 const { windowRole } = require('./role');
 const { DEFAULT_HUB_PORT, DEFAULT_TUNNEL_LABEL, SCHEMA, localEndpoint } = require('./protocol');
 
 let running = null;
 
-const HUB_COMMANDS = ['zooHub.enableHub', 'zooHub.disableHub', 'zooHub.refresh', 'zooHub.renameMachine', 'zooHub.forgetMachine'];
+const HUB_COMMANDS = ['zooHub.enableHub', 'zooHub.disableHub', 'zooHub.refresh', 'zooHub.renameMachine', 'zooHub.forgetMachine', 'zooHub.takeOverHub'];
 const ALL_COMMANDS = [...HUB_COMMANDS, 'zooHub.showTask', 'zooHub.showLog', 'zooHub.status', 'zooHub.signIn'];
 const WINDOWS_ONLY_TEXT = 'Zoo Hub: Run this from a Windows window on the hub computer.';
 
@@ -103,7 +103,7 @@ async function activate(context) {
   const startHub = () => {
     if (!role.hub || r.hub || r.stopped) return;
     const notifyConfig = () => ({ attention: cfg().get('notify.attention', true), done: cfg().get('notify.done', true) });
-    r.hub = new HubRole({ log, port, useTunnel, tokenSource, tunnelLabel, version, notifyConfig });
+    r.hub = new HubRole({ log, port, useTunnel, tokenSource, tunnelLabel, version, notifyConfig, machineLabel: identity.machineLabel });
     r.hub.on('state', render);
     r.hub.on('notify', notify);
     r.hub.start();
@@ -137,7 +137,16 @@ async function activate(context) {
     }),
     hubOptions: { port, useTunnel, tokenSource, tunnelLabel, heartbeatMs, version, wslDistro },
   });
+  const machineStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 99);
+  const renderMachine = () => {
+    if (r.stopped || !r.link) return;
+    const s = machineStatusText(r.link.link(), !!(r.roo && r.roo.api));
+    machineStatus.text = s.text; machineStatus.tooltip = s.tooltip; machineStatus.command = s.command; machineStatus.show();
+  };
+  r.link.on('status', renderMachine);
+  r.disposables.push(machineStatus);
   r.link.start();
+  renderMachine();
   r.roo.on('changed', () => { if (r.link) r.link.publishOwn(); });
   r.roo.start().then((ok) => { if (ok && !r.stopped) r.link.publishOwn(); }, (e) => log.error(`Roo watcher failed to start: ${(e && e.stack) || e}`));
 
@@ -147,7 +156,17 @@ async function activate(context) {
     fs.mkdirSync(dataDir(), { recursive: true });
     fs.writeFileSync(flagFile, `enabled ${new Date().toISOString()} on ${hostName}\n`);
     startHub();
-    vscode.window.showInformationMessage('Zoo Hub: this computer now shows Roo tasks from all your machines (Zoo Hub icon in the activity bar). Enable it on one computer only.');
+    vscode.window.showInformationMessage('Zoo Hub: this computer now shows Roo tasks from all your machines (Zoo Hub icon in the activity bar). If another computer already hosts the hub, this one waits and offers "Take over the hub".');
+  }));
+  reg('zooHub.takeOverHub', hubCommand(async () => {
+    if (!r.hub) { vscode.window.showInformationMessage('Zoo Hub: enable the hub on this computer first'); return; }
+    const st = r.hub.snapshot();
+    const tunnelState = r.hub.role === 'host' ? r.hub.tunnel.state : st && st.tunnel && st.tunnel.state;
+    if (tunnelState === 'hosting') { vscode.window.showInformationMessage('Zoo Hub: this computer already hosts the hub'); return; }
+    const owner = (r.hub.role === 'host' ? r.hub.tunnel.owner : st && st.tunnel && st.tunnel.owner) || 'the other computer';
+    const choice = await vscode.window.showWarningMessage(`Take over the hub from ${owner}? ${owner} will stop hosting.`, { modal: true }, 'Take over');
+    if (choice !== 'Take over' || !r.hub) return;
+    try { await r.hub.takeOver(); } catch (e) { vscode.window.showErrorMessage(`Zoo Hub: take over failed: ${e.message}`); }
   }));
   reg('zooHub.disableHub', hubCommand(() => {
     try { fs.unlinkSync(flagFile); } catch { /* not enabled */ }
@@ -186,7 +205,7 @@ async function activate(context) {
     }
     if (r.hub) {
       const s = r.hub.status();
-      lines.push(`Hub on this computer: ${s.role}, tunnel ${s.tunnel.state}${s.tunnel.error ? ` (${s.tunnel.error})` : ''}${s.incompatible ? ` (incompatible: ${s.incompatible})` : ''}`);
+      lines.push(`Hub on this computer: ${s.role}, tunnel ${s.tunnel.state}${s.tunnel.owner ? ` (hub runs on ${s.tunnel.owner})` : ''}${s.tunnel.error ? ` (${s.tunnel.error})` : ''}${s.incompatible ? ` (incompatible: ${s.incompatible})` : ''}`);
       if (s.rejected && s.rejected.length) lines.push(`Rejected (protocol schema differs from ${SCHEMA}): ${s.rejected.map((p) => `${p.name} schema ${p.schema === undefined ? '?' : p.schema}, Zoo Hub ${p.version || '?'}`).join('; ')}`);
       if (s.role === 'viewer') lines.push('Rejected peers and windows needing a reload: run this in the window that hosts the hub');
       if (s.traffic) lines.push(s.traffic);
@@ -203,6 +222,7 @@ async function activate(context) {
   reg('zooHub.signIn', async () => {
     try {
       const ok = await tokenSource.interactiveSignIn();
+      if (ok && r.link) r.link.retry();
       vscode.window.showInformationMessage(ok ? 'Zoo Hub: signed in.' : 'Zoo Hub: sign-in was cancelled.');
     } catch (e) { vscode.window.showErrorMessage(`Zoo Hub: sign-in failed: ${e.message}`); }
   });

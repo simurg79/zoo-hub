@@ -15,7 +15,8 @@ Support for [Zoo Code](https://github.com/Zoo-Code-Org/Zoo-Code), the community 
   parents are shown. Other tasks, such as finished sibling subtasks or Roo chats in an editor tab, are not shown.
 - **One window per machine** carries the connection. If it closes, another window on that machine takes over.
 - **One computer runs the hub**: the **Zoo Hub** view in the activity bar, a status-bar count of tasks that need you,
-  and notifications.
+  and notifications. A second computer with the hub enabled refuses to host while the first one answers, and shows
+  which computer hosts until you take over.
 - Machines reach the hub through a **private Microsoft Dev Tunnel** that only your account can use. Connections are
   outbound only; the hub itself listens only on `127.0.0.1`.
 
@@ -57,8 +58,15 @@ The hub runs only in a Windows window.
 - On the hub computer, open the **Zoo Hub** icon in the activity bar. Hover over a task to see its question, the
   full command waiting for approval, or its completion summary; click it to open the details. A command too long to
   send shows "(command too long to send)".
-- To move the hub, run *Zoo Hub: Stop showing all machines on this computer (disable hub)* on the old computer, then
-  *Zoo Hub: Show all machines on this computer (enable hub)* on the new one. Enable it on one computer only.
+- To move the hub, run *Zoo Hub: Show all machines on this computer (enable hub)* on the new computer, then
+  *Zoo Hub: Take over the hub* there and confirm; the old computer stops hosting and shows the new one's name. Or
+  stop the old hub first (disable it or switch that computer off); the new one then hosts at once. A hub computer
+  that comes back while another hosts steps down instead of taking the hub back.
+- Every supported window shows a machine status item: **Zoo Hub** (connected), **waiting**, **sign in** or
+  **incompatible**.
+  Its tooltip gives the cause; click it to sign in or to see the connection status. A machine that needs to sign in
+  but still reaches the hub shows "sign-in needed" in the hub view. While the hub is unreachable, machines retry
+  less often, up to every 2 minutes.
 - Machines show *Late* after 3 missed check-ins and *Offline* after 10, without alerts. The view shows
   **Hub disconnected** when the hub cannot check machines because its tunnel is down or the computer slept.
 - If a window stops checking in but its machine still reports, it shows *stale*. Its tasks show their last known
