@@ -64,6 +64,11 @@ The hub runs only in a Windows window.
 - If a window stops checking in but its machine still reports, it shows *stale*. Its tasks show their last known
   state, don't count toward "needs you" and don't alert. After 10 minutes without Roo events, a running task
   shows "no Roo events for ...": a hint, not an alert or a failure.
+- If Roo Code stops sending events while its task files keep changing, the window shows "Roo API silent · from
+  saved task files" and its tasks show their saved state until Roo's events resume.
+- A saved task that still looks running shows *Unknown* after 10 minutes without file changes, or once its window
+  closes, until its files change.
+- Roo Code's custom storage path setting is followed; a change takes effect after a window reload.
 - Diagnostics: *Zoo Hub: Show connection status* (also lists windows that still need a reload after an update and,
   on the hub, the relay traffic Zoo Hub measured this month),
   *Zoo Hub: Show log*, `scripts\status.ps1`, `%LOCALAPPDATA%\ZooHub\logs`, and inside WSL

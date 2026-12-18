@@ -29,7 +29,7 @@ function normWindow(w, offset, now) {
   const tasks = (Array.isArray(w.tasks) ? w.tasks : []).filter((t) => t && typeof t.taskId === 'string').slice(0, MAX_TASKS_PER_WINDOW);
   return {
     windowId: str(w.windowId, 80), workspace: whole(w.workspace), rooVersion: str(w.rooVersion, 30), source: str(w.source, 10),
-    zooHubVersion: str(w.zooHubVersion, 30), stale: w.stale === true, updatedAt: now, tasks: tasks.map((t) => normTask(t, offset, now)),
+    zooHubVersion: str(w.zooHubVersion, 30), stale: w.stale === true, apiSilent: w.apiSilent === true, updatedAt: now, tasks: tasks.map((t) => normTask(t, offset, now)),
   };
 }
 function tasksOf(m) {

@@ -64,10 +64,12 @@ function windowNode(m, w, now) {
   const item = new vscode.TreeItem(baseName(w.workspace) || '(no folder)', vscode.TreeItemCollapsibleState.Expanded);
   const attn = w.stale ? 0 : w.tasks.filter((t) => ATTENTION.has(t.state)).length;
   const fromDisk = w.source === 'disk';
-  item.description = w.stale ? 'stale' : `${w.tasks.length} task${w.tasks.length === 1 ? '' : 's'}${attn ? ` · ${needs(attn)}` : ''}${fromDisk ? ' · from saved task files' : ''}`;
-  item.iconPath = w.stale ? icon('warning', 'charts.orange') : icon(fromDisk ? 'history' : 'window');
+  const silent = w.apiSilent && !w.stale;
+  item.description = w.stale ? 'stale' : silent ? 'Roo API silent · from saved task files'
+    : `${w.tasks.length} task${w.tasks.length === 1 ? '' : 's'}${attn ? ` · ${needs(attn)}` : ''}${fromDisk ? ' · from saved task files' : ''}`;
+  item.iconPath = w.stale ? icon('warning', 'charts.orange') : silent ? icon('plug') : icon(fromDisk ? 'history' : 'window');
   item.id = `w:${m.machineId}:${w.windowId}`;
-  item.tooltip = `${w.workspace || 'No folder'}${w.stale ? '\n\nWindow not responding: tasks show their last known state.' : ''}${fromDisk ? '\n\nRead from Roo\'s saved task files: the most recent saved task in a folder with no open Roo window, and its parent tasks. The state is inferred from the last saved message.' : ''}`;
+  item.tooltip = `${w.workspace || 'No folder'}${w.stale ? '\n\nWindow not responding: tasks show their last known state.' : ''}${silent ? '\n\nRoo Code stopped sending events while its task files keep changing; tasks show saved-file state.' : ''}${fromDisk ? '\n\nRead from Roo\'s saved task files: the most recent saved task in a folder with no open Roo window, and its parent tasks. The state is inferred from the last saved message.' : ''}`;
   const ids = new Set(w.tasks.map((t) => t.taskId));
   const kids = new Map();
   const roots = [];

@@ -21,6 +21,25 @@ class DiskTasks extends EventEmitter {
     this.defaultFollowupDelayMs = defaultFollowupDelayMs; this.followupSettings = followupSettings;
     this.tasks = new Map(); this.dirty = new Set(); this.watcher = null; this.timers = []; this.flushTimer = null; this.stopped = false; this.lastFull = 0;
     this.pinned = new Set(); // ancestors in a task stack: kept whatever their age
+    this.closedAt = new Map(); // lower-cased folder -> closure cutoff of its last live window
+  }
+
+  /** A live window for this folder closed: earlier writes no longer show the task Running. */
+  async folderClosed(workspace, at) {
+    const key = (workspace || '').toLowerCase();
+    this.closedAt.set(key, at);
+    let changed = false;
+    for (const [id, e] of this.tasks) if ((e.workspace || '').toLowerCase() === key) changed = (await this.load(id, true)) || changed;
+    if (changed && !this.stopped) this.emit('changed');
+  }
+
+  cutoffFor(workspace, now) {
+    const key = (workspace || '').toLowerCase();
+    const at = this.closedAt.get(key);
+    if (at === undefined) return undefined;
+    // Past the running window the time rule alone gives Unknown.
+    if (now - at > RUNNING_WINDOW_MS) { this.closedAt.delete(key); return undefined; }
+    return at;
   }
 
   async start() {
@@ -126,11 +145,13 @@ class DiskTasks extends EventEmitter {
     let tail = false;
     let read;
     try { read = await readMessages(path.join(dir, 'ui_messages.json')); } catch { return false; } // being rewritten: the next change event reads it again
+    const workspace = typeof h.workspace === 'string' && h.workspace ? h.workspace : null;
     if (read.tooLarge) d = { state: h.status === 'completed' ? State.Done : State.Unknown, detail: '(task history too large to inspect)', title: null, stateSince: st.mtimeMs, recheckAt: null };
     else {
       tail = read.tail;
       const deferFollowup = (m) => this.followupDelay(m) !== null;
-      d = savedState(read.messages, h, st.mtimeMs, now, { runningWindowMs: RUNNING_WINDOW_MS, askGraceMs: this.askGraceMs, deferFollowup });
+      const runningAfter = this.cutoffFor(workspace, now);
+      d = savedState(read.messages, h, st.mtimeMs, now, { runningWindowMs: RUNNING_WINDOW_MS, askGraceMs: this.askGraceMs, deferFollowup, runningAfter });
     }
     let alertAfter = null; let firstSeen = null;
     if (d.deferredAsk) {
@@ -146,7 +167,6 @@ class DiskTasks extends EventEmitter {
       costUsd: typeof h.totalCost === 'number' ? h.totalCost : null, source: 'disk', alertAfter,
     };
     const before = prev ? reportSignature(prev.t) : null;
-    const workspace = typeof h.workspace === 'string' && h.workspace ? h.workspace : null;
     // An activity-only write can make this the folder's newest task, which changes the reported stack.
     const headBefore = this.folderHead(workspace);
     this.tasks.set(id, { t, workspace, mtimeMs, sig, recheckAt: d.recheckAt || null, askTs: d.deferredAsk ? d.askTs : null, firstSeen });

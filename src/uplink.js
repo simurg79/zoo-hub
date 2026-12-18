@@ -201,6 +201,20 @@ class MachineLink extends EventEmitter {
     this.pacing = new Map(); this.omitted = 0; this.ownTooLarge = false;
     this.minHeartbeatMs = o.minHeartbeatMs === undefined ? 5000 : o.minHeartbeatMs;
     this.aliveTimer = null; this.staleTimer = null; this.checkIns = new Map();
+    this.closureDelayMs = o.closureDelayMs === undefined ? 2000 : o.closureDelayMs;
+    this.closureTimers = new Set();
+  }
+
+  /** Roo's own shutdown save lands after the pipe closes, so the cutoff waits closureDelayMs. */
+  scheduleClosure(workspace) {
+    const timer = setTimeout(() => {
+      this.closureTimers.delete(timer);
+      if (this.stopped || !this.disk) return;
+      const key = folderKey(workspace);
+      for (const w of this.windows.values()) if (w.source !== 'disk' && w.rooVersion && folderKey(w.workspace) === key) return;
+      this.disk.folderClosed(workspace, Date.now()).catch((e) => this.log.warn(`rereading closed folder failed: ${e.message}`));
+    }, this.closureDelayMs);
+    this.closureTimers.add(timer);
   }
   heartbeatMs() { return (this.hubOptions && this.hubOptions.heartbeatMs) || DEFAULT_HEARTBEAT_MS; }
   status() { return { role: this.role, windows: this.role === 'uplink' ? this.windows.size : null, hub: this.hub ? this.hub.status() : null }; }
@@ -372,7 +386,9 @@ class MachineLink extends EventEmitter {
     sock.on('close', () => {
       this.members.delete(sock); this.checkIns.delete(sock);
       const wid = checkIn.windowId;
+      const closing = wid && this.windows.get(wid);
       if (wid && this.windows.delete(wid) && this.hub) this.hub.sendGone(wid);
+      if (closing && closing.rooVersion) this.scheduleClosure(closing.workspace);
       this.scheduleDisk();
     });
   }
@@ -396,6 +412,8 @@ class MachineLink extends EventEmitter {
     clearTimeout(this.retryTimer); clearInterval(this.warmTimer); clearTimeout(this.diskTimer);
     for (const pace of this.pacing.values()) clearTimeout(pace.timer);
     clearInterval(this.aliveTimer); clearInterval(this.staleTimer);
+    for (const timer of this.closureTimers) clearTimeout(timer);
+    this.closureTimers.clear();
     if (this.disk) this.disk.stop();
     if (this.hub) this.hub.stop();
     for (const s of this.members) s.destroy();
