@@ -61,7 +61,7 @@ class HubModel {
   get(id) {
     let m = this.machines.get(id);
     if (!m) {
-      m = { machineId: id, label: null, host: null, beaconVersion: null, wslDistro: null, heartbeatMs: DEFAULT_HEARTBEAT_MS, status: 'offline', lastSeen: 0, offlineSince: null, synced: false, windows: new Map(), omittedFolders: 0 };
+      m = { machineId: id, label: null, host: null, beaconVersion: null, wslDistro: null, heartbeatMs: DEFAULT_HEARTBEAT_MS, status: 'offline', lastSeen: 0, offlineSince: null, synced: false, windows: new Map(), omittedFolders: 0, signInNeeded: false };
       this.machines.set(id, m);
     }
     return m;
@@ -81,7 +81,12 @@ class HubModel {
     m.wslDistro = typeof info.wslDistro === 'string' ? info.wslDistro.slice(0, 80) : null;
     const hb = num(info.heartbeatMs);
     m.heartbeatMs = hb === null ? DEFAULT_HEARTBEAT_MS : Math.min(MAX_HEARTBEAT_MS, Math.max(this.minHeartbeatMs, hb));
-    m.synced = false;
+    m.synced = false; m.signInNeeded = false;
+    return this.seen(m, now);
+  }
+  signIn(id, needed, now) {
+    const m = this.get(id);
+    m.signInNeeded = needed;
     return this.seen(m, now);
   }
   heartbeat(id, now) { return this.seen(this.get(id), now); }
@@ -176,7 +181,7 @@ class HubModel {
     return [...this.machines.values()].map((m) => ({
       machineId: m.machineId, label: m.label, host: m.host, beaconVersion: m.beaconVersion, wslDistro: m.wslDistro,
       heartbeatMs: m.heartbeatMs, status: m.status, online: m.status !== 'offline', lastSeen: m.lastSeen,
-      offlineSince: m.offlineSince, omittedFolders: m.omittedFolders, windows: [...m.windows.values()],
+      offlineSince: m.offlineSince, omittedFolders: m.omittedFolders, signInNeeded: m.signInNeeded, windows: [...m.windows.values()],
     }));
   }
 }

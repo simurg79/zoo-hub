@@ -529,7 +529,7 @@ test('hub snapshot shows hub disconnected while its tunnel is not hosting; machi
   try {
     await until(() => hub.role === 'host', 3000, 'host');
     hub.model.hello('A', { heartbeatMs: 5000 }, Date.now());
-    hub.useTunnel = true; hub.tunnel = { state: 'reconnecting' };
+    hub.useTunnel = true; hub.tunnel = { state: 'connecting' };
     const notified = []; hub.on('notify', (x) => notified.push(...x));
     const t0 = Date.now();
     for (let iter = 1; iter <= 120; iter++) hub.sweep(t0 + iter * 1000, iter * 1000);

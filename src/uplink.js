@@ -8,6 +8,9 @@ const { SCHEMA, MAX_LINE, LOCAL_MAX_LINE, ndjson, fitWindow, median, pushCapped 
 const { ATTENTION, reportSignature } = require('./state');
 
 const INCOMPATIBLE_RETRY_MS = 5 * 60000;
+const FIRST_BACKOFF_MS = 1000;
+const MAX_BACKOFF_MS = 2 * 60000;
+const DIRECT_BLOCK_MS = 5 * 60000;
 const DEFAULT_HEARTBEAT_MS = 15000;
 const MAX_HEARTBEAT_MS = 300000;
 const STALE_INTERVALS = 3;
@@ -56,6 +59,8 @@ class HubLink extends EventEmitter {
     this.getOmitted = o.getOmitted || (() => 0);
     this.useTunnel = o.useTunnel !== false; this.tokenSource = o.tokenSource; this.tunnelLabel = o.tunnelLabel;
     this.heartbeatMs = o.heartbeatMs || 15000; this.version = o.version; this.connectTimeoutMs = o.connectTimeoutMs || 45000;
+    this.firstBackoffMs = o.firstBackoffMs || FIRST_BACKOFF_MS; this.maxBackoffMs = o.maxBackoffMs || MAX_BACKOFF_MS;
+    this.tokenCheckMs = o.tokenCheckMs || 10 * 60000; this.backoff = this.firstBackoffMs; this.waits = [];
     this.wslDistro = typeof o.wslDistro === 'string' ? o.wslDistro : null; this.relayOnly = this.wslDistro !== null;
     this.state = 'idle'; this.via = null; this.lastError = null; this.connectedAt = null;
     this.write = null; this.stream = null; this.stopped = false; this.offsets = []; this.rtts = []; this.directBlockedUntil = 0;
@@ -71,30 +76,39 @@ class HubLink extends EventEmitter {
   setState(s, err) { this.state = s; if (err !== undefined) this.lastError = err; this.emit('status'); }
   start() { this.loop().catch((e) => this.log.error(`hub link stopped unexpectedly: ${(e && e.stack) || e}`)); }
   stop() { this.stopped = true; if (this.stream) this.stream.destroy(); if (this.wake) this.wake(); this.setState('stopped'); }
+  /** After an explicit sign-in or a member's retry: start over at the first wait and cut the current one. */
+  resetBackoff() {
+    this.backoff = this.firstBackoffMs;
+    if (this.checkToken) this.checkToken();
+    else if (this.wake && this.state !== 'incompatible') this.wake();
+  }
+  signInFailing() { return this.useTunnel && !!(this.tokenSource && this.tokenSource.lastError); }
 
   async loop() {
-    let backoff = 1000;
     while (!this.stopped) {
-      let conn = null; let incompatible = false;
+      let conn = null; let incompatible = false; let retryNow = false;
       try {
         this.setState('connecting');
         conn = await this.connect();
         if (this.stopped) break;
-        backoff = 1000;
         await this.session(conn);
+        if (!this.stopped) this.setState(this.signInFailing() ? 'signin' : 'waiting', 'the hub closed the connection');
       } catch (e) {
         if (this.stopped) break;
-        incompatible = e.incompatible === true;
-        this.setState(incompatible ? 'incompatible' : 'waiting', e.message);
-        if (!incompatible) this.log.info(`hub connection: ${e.message}; retrying in ${Math.round(backoff / 1000)} s`);
+        incompatible = e.incompatible === true; retryNow = e.retryNow === true;
+        this.setState(incompatible ? 'incompatible' : this.signInFailing() ? 'signin' : 'waiting', e.message);
+        if (!incompatible && !retryNow) this.log.info(`hub connection: ${e.message}; retrying in ${Math.round(this.backoff / 1000)} s`);
       } finally {
         if (conn) conn.dispose();
         this.write = null; this.stream = null;
       }
       if (this.stopped) break;
       if (incompatible) { await this.pause(INCOMPATIBLE_RETRY_MS); continue; }
-      await this.pause(backoff + Math.floor(Math.random() * 500));
-      backoff = Math.min(backoff * 2, /not found/.test(this.lastError || '') ? 60000 : 30000);
+      if (retryNow) continue;
+      const wait = this.backoff + Math.floor(Math.random() * 500);
+      pushCapped(this.waits, this.backoff, 20);
+      this.backoff = Math.min(this.backoff * 2, this.maxBackoffMs);
+      await this.pause(wait);
     }
   }
 
@@ -112,12 +126,12 @@ class HubLink extends EventEmitter {
     return new Promise((resolve, reject) => {
       this.stream = stream;
       let done = false; let welcomed = false; let lastPong = Date.now();
-      let welcomeTimer = null; let pingTimer = null;
+      let welcomeTimer = null; let pingTimer = null; let tokenTimer = null; let signInSent = false;
       const pending = new Map();
       const finish = (err) => {
         if (done) return;
         done = true;
-        clearTimeout(welcomeTimer); clearInterval(pingTimer);
+        clearTimeout(welcomeTimer); clearInterval(pingTimer); clearInterval(tokenTimer); this.checkToken = null;
         this.write = null;
         if (welcomed) this.log.info(`hub connection closed (${err ? err.message : 'closed by the hub'})`);
         if (err) reject(err); else resolve();
@@ -133,6 +147,15 @@ class HubLink extends EventEmitter {
       };
       const write = ndjson(stream, (m) => {
         if (done) return;
+        if (m.type === 'reject' && m.reason === 'notOwner') {
+          // This computer's hub window is not the active hub: go to the relay at once.
+          this.directBlockedUntil = Date.now() + DIRECT_BLOCK_MS;
+          const e = new Error(`the hub window on this computer is not hosting (hub runs on ${m.owner || 'another computer'})`);
+          e.retryNow = true;
+          stream.destroy();
+          finish(e);
+          return;
+        }
         if (m.type === 'reject') { incompatible(`the hub rejected this machine (hub schema ${m.hubSchema})`); return; }
         if (m.type === 'welcome' && !welcomed && m.schema !== SCHEMA) {
           incompatible(`the hub uses schema ${m.schema === undefined ? 'unknown' : m.schema}`);
@@ -141,7 +164,19 @@ class HubLink extends EventEmitter {
         if (m.type === 'welcome' && !welcomed) {
           welcomed = true; clearTimeout(welcomeTimer); lastPong = Date.now();
           this.via = via; this.connectedAt = Date.now(); this.write = write;
+          this.backoff = this.firstBackoffMs;
           this.setState('connected', null);
+          if (via === 'tunnel') {
+            // A relay connection outlives its token; check renewal while the hub can still be told.
+            this.checkToken = () => this.tokenSource.getHeader().then(() => {
+              if (done || !signInSent) return;
+              signInSent = false; write({ type: 'signIn', needed: false }); this.setState('connected', null);
+            }, (err) => {
+              if (done) return;
+              signInSent = true; write({ type: 'signIn', needed: true }); this.setState('signin', err.message);
+            });
+            tokenTimer = setInterval(this.checkToken, this.tokenCheckMs);
+          }
           this.log.info(`connected to the hub ${via === 'direct' ? 'on this machine' : 'through the dev tunnel'}`);
           const all = this.getWindows();
           const { inline, rest } = splitSync(all);
@@ -163,7 +198,7 @@ class HubLink extends EventEmitter {
       if (this.wslDistro !== null) hello.wslDistro = this.wslDistro;
       write(hello);
       welcomeTimer = setTimeout(() => {
-        if (via === 'direct') this.directBlockedUntil = Date.now() + 5 * 60000; // something else owns the port
+        if (via === 'direct') this.directBlockedUntil = Date.now() + DIRECT_BLOCK_MS; // something else owns the port
         stream.destroy();
         finish(new Error(`no answer from the hub via ${via}`));
       }, 10000);
@@ -184,6 +219,13 @@ class HubLink extends EventEmitter {
   sendOmitted(omitted) { if (this.write) this.write({ type: 'diskOmitted', omitted }); }
 }
 
+const LINK_STATES = new Set(['connected', 'signin', 'incompatible']);
+/** Machine status as members see it: connected, waiting, signin or incompatible. */
+function linkState(hubStatus) {
+  if (!hubStatus) return { state: 'waiting', detail: null };
+  return { state: LINK_STATES.has(hubStatus.state) ? hubStatus.state : 'waiting', detail: hubStatus.lastError || null };
+}
+
 /**
  * One uplink per machine. The first VS Code window that can listen on the per-user local pipe becomes the uplink
  * and holds the only hub connection; other windows connect to that pipe and send their tasks through it.
@@ -202,7 +244,25 @@ class MachineLink extends EventEmitter {
     this.minHeartbeatMs = o.minHeartbeatMs === undefined ? 5000 : o.minHeartbeatMs;
     this.aliveTimer = null; this.staleTimer = null; this.checkIns = new Map();
     this.closureDelayMs = o.closureDelayMs === undefined ? 2000 : o.closureDelayMs;
-    this.closureTimers = new Set();
+    this.closureTimers = new Set(); this.memberLink = null; this.memberWrites = new Set();
+  }
+
+  /** This machine's reporting state; a member shows what the uplink last sent, waiting before that. */
+  link() {
+    if (this.role === 'uplink' && this.hub) return linkState(this.hub.status());
+    if (this.role === 'member' && this.memberLink) return this.memberLink;
+    return { state: 'waiting', detail: null };
+  }
+
+  /** After a successful explicit sign-in anywhere on this machine. */
+  retry() {
+    if (this.role === 'uplink' && this.hub) this.hub.resetBackoff();
+    else if (this.role === 'member' && this.memberWrite) this.memberWrite({ type: 'retry' });
+  }
+
+  broadcastLink() {
+    const message = { type: 'link', ...this.link() };
+    for (const write of this.memberWrites) write(message);
   }
 
   /** Roo's own shutdown save lands after the pipe closes, so the cutoff waits closureDelayMs. */
@@ -243,7 +303,11 @@ class MachineLink extends EventEmitter {
     });
     sock.once('connect', () => {
       joined = true; this.role = 'member'; this.memberSock = sock;
-      this.memberWrite = ndjson(sock, () => {});
+      this.memberWrite = ndjson(sock, (m) => {
+        if (m.type !== 'link' || typeof m.state !== 'string') return;
+        this.memberLink = { state: m.state, detail: typeof m.detail === 'string' ? m.detail : null };
+        this.emit('status');
+      });
       this.log.info('machine uplink: another VS Code window carries this machine\'s connection; sending tasks through it');
       this.warmToken();
       const alive = () => { if (this.memberWrite) this.memberWrite({ type: 'alive', heartbeatMs: this.heartbeatMs() }); };
@@ -254,7 +318,7 @@ class MachineLink extends EventEmitter {
       this.emit('status');
     });
     sock.on('close', () => {
-      if (this.memberSock === sock) { this.memberSock = null; this.memberWrite = null; clearInterval(this.aliveTimer); this.aliveTimer = null; }
+      if (this.memberSock === sock) { this.memberSock = null; this.memberWrite = null; this.memberLink = null; clearInterval(this.aliveTimer); this.aliveTimer = null; }
       if (this.stopped) return;
       this.role = 'starting'; this.emit('status');
       this.later(() => this.tryLead(), joined ? 200 + Math.floor(Math.random() * 1500) : 1000 + Math.floor(Math.random() * 2000));
@@ -278,7 +342,7 @@ class MachineLink extends EventEmitter {
     if (own) this.windows.set(own.windowId, own);
     this.log.info('machine uplink: this window carries this machine\'s connection to the hub');
     this.hub = new HubLink({ ...this.hubOptions, log: this.log, identity: this.identity, getWindows: () => [...this.windows.values()], getOmitted: () => this.omitted });
-    this.hub.on('status', () => this.emit('status'));
+    this.hub.on('status', () => { this.broadcastLink(); this.emit('status'); });
     this.hub.start();
     if (this.diskDir) this.startDisk();
     this.staleTimer = setInterval(() => this.checkStale(performance.now()), 1000);
@@ -366,7 +430,8 @@ class MachineLink extends EventEmitter {
     this.members.add(sock);
     this.checkIns.set(sock, checkIn);
     sock.on('error', () => {});
-    ndjson(sock, (m) => {
+    const write = ndjson(sock, (m) => {
+      if (m.type === 'retry') { if (this.hub) this.hub.resetBackoff(); return; }
       if (m.type === 'alive') {
         const hb = typeof m.heartbeatMs === 'number' && Number.isFinite(m.heartbeatMs) ? m.heartbeatMs : DEFAULT_HEARTBEAT_MS;
         checkIn.intervalMs = Math.min(MAX_HEARTBEAT_MS, Math.max(this.minHeartbeatMs, hb));
@@ -383,8 +448,10 @@ class MachineLink extends EventEmitter {
         if (w && w.stale) { delete w.stale; if (this.hub) this.hub.sendWindow(w); }
       }
     }, undefined, LOCAL_MAX_LINE);
+    this.memberWrites.add(write);
+    write({ type: 'link', ...this.link() });
     sock.on('close', () => {
-      this.members.delete(sock); this.checkIns.delete(sock);
+      this.members.delete(sock); this.checkIns.delete(sock); this.memberWrites.delete(write);
       const wid = checkIn.windowId;
       const closing = wid && this.windows.get(wid);
       if (wid && this.windows.delete(wid) && this.hub) this.hub.sendGone(wid);
@@ -424,4 +491,4 @@ class MachineLink extends EventEmitter {
   }
 }
 
-module.exports = { MachineLink, HubLink, tryDirect, withTimeout, splitSync };
+module.exports = { MachineLink, HubLink, tryDirect, withTimeout, splitSync, linkState };

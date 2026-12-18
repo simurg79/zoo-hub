@@ -1,8 +1,10 @@
 'use strict';
 const { exec } = require('child_process');
-const { DEVTUNNELS_RESOURCE } = require('./protocol');
+const { DEVTUNNELS_RESOURCE, MAX_LINE, ndjson } = require('./protocol');
 
 let sdk = null;
+/** Tests replace the Dev Tunnels SDK with a fake relay; null restores the real one. */
+function setSdkForTests(fake) { sdk = fake; }
 function loadSdk() {
   if (!sdk) {
     sdk = {
@@ -78,16 +80,28 @@ function managementClient(tokenSource, version) {
   return new TunnelManagementHttpClient({ name: 'zoo-hub', version: version || '0' }, ManagementApiVersions.Version20230927preview, () => tokenSource.getHeader());
 }
 
-async function findTunnel(client, label, scopes) {
+const createdAt = (t) => { const ms = t.created ? new Date(t.created).getTime() : NaN; return Number.isFinite(ms) ? ms : Infinity; };
+
+/** Oldest tunnel carrying the label, then lowest id: hubs and uplinks that see duplicates all pick the same one. */
+function pickTunnel(all, label) {
+  const matching = (all || []).filter((x) => (x.labels || []).includes(label));
+  matching.sort((a, b) => (createdAt(a) - createdAt(b)) || String(a.tunnelId).localeCompare(String(b.tunnelId)));
+  return { tunnel: matching[0] || null, count: matching.length };
+}
+
+const loggedDuplicates = new Set();
+async function findTunnel(client, label, scopes, log) {
   const all = await client.listTunnels(undefined, undefined, { includePorts: true });
-  const t = (all || []).find((x) => (x.labels || []).includes(label));
+  const { tunnel: t, count } = pickTunnel(all, label);
   if (!t) return null;
+  const note = `${count} tunnels carry label ${label}; using ${t.tunnelId}`;
+  if (log && count > 1 && !loggedDuplicates.has(note)) { loggedDuplicates.add(note); log.info(note); }
   return client.getTunnel({ tunnelId: t.tunnelId, clusterId: t.clusterId }, { tokenScopes: scopes, includePorts: true });
 }
 
 async function ensureHubTunnel(client, label, port, log) {
   const { TunnelAccessScopes } = loadSdk().contracts;
-  let t = await findTunnel(client, label, [TunnelAccessScopes.Host]);
+  let t = await findTunnel(client, label, [TunnelAccessScopes.Host], log);
   if (!t) {
     log.info(`creating private tunnel "${label}" (only your account can use it)`);
     await client.createTunnel({ labels: [label], ports: [{ portNumber: port, protocol: 'auto' }] }, { tokenScopes: [TunnelAccessScopes.Host], includePorts: true });
@@ -107,23 +121,33 @@ async function hostTunnel({ tokenSource, label, port, log, version, onStatus }) 
   const t = await ensureHubTunnel(client, label, port, log);
   const host = new TunnelRelayTunnelHost(client);
   host.connectionStatusChanged((e) => { try { if (onStatus) onStatus(e.status, e.previousStatus); } catch { /* ignore */ } });
-  try { await host.connect(t); } catch (e) { try { host.dispose(); } catch { /* ignore */ } throw e; }
+  // Every return to hosting must pass the hub's probe, so the SDK must not restore a dropped host by itself.
+  try { await host.connect(t, { enableReconnect: false }); } catch (e) { try { host.dispose(); } catch { /* ignore */ } throw e; }
   return { tunnelId: `${t.tunnelId}.${t.clusterId}`, dispose: () => { try { host.dispose(); } catch { /* ignore */ } } };
 }
 
-async function connectClient({ tokenSource, label, port, version }) {
+const NO_HOST = /No hosts are currently accepting connections/i;
+const noHubError = (message) => { const e = new Error(message); e.noHub = true; return e; };
+
+/** Errors that show no hub is hosting carry `noHub`; onConnected fires once the relay client connection succeeds. */
+async function connectClient({ tokenSource, label, port, version, onConnected }) {
   const { contracts: { TunnelAccessScopes }, conns: { TunnelRelayTunnelClient } } = loadSdk();
   const client = managementClient(tokenSource, version);
   const t = await findTunnel(client, label, [TunnelAccessScopes.Connect]);
-  if (!t) throw new Error(`hub tunnel "${label}" not found (no hub has been started yet)`);
+  if (!t) throw noHubError(`hub tunnel "${label}" not found (no hub has been started yet)`);
   const tc = new TunnelRelayTunnelClient(client);
   tc.acceptLocalConnectionsForForwardedPorts = false; // never open a local port on this machine
   let stream;
   try {
     await tc.connect(t);
+    if (onConnected) onConnected();
     await tc.waitForForwardedPort(port);
     stream = await tc.connectToForwardedPort(port);
-  } catch (e) { try { tc.dispose(); } catch { /* ignore */ } throw e; }
+  } catch (e) {
+    try { tc.dispose(); } catch { /* ignore */ }
+    if (NO_HOST.test((e && e.message) || '')) throw noHubError(e.message);
+    throw e;
+  }
   // After the SDK re-establishes a session the forwarded stream is dead: close it so the caller reconnects at once.
   tc.connectionStatusChanged((e) => {
     if ((e.previousStatus === 'connecting' && e.status === 'connected') || e.status === 'disconnected') { try { stream.destroy(); } catch { /* ignore */ } }
@@ -131,4 +155,39 @@ async function connectClient({ tokenSource, label, port, version }) {
   return { stream, via: 'tunnel', dispose: () => { try { stream.destroy(); } catch { /* ignore */ } try { tc.dispose(); } catch { /* ignore */ } } };
 }
 
-module.exports = { TokenSource, managementClient, findTunnel, ensureHubTunnel, hostTunnel, connectClient, loadSdk };
+/**
+ * Send one hello through the relay and wait for the hub's answer.
+ * 1. Answered: resolves { answered: true, type, owner } on hubInfo, tookOver or reject.
+ * 2. No hub: resolves { noHub: reason } when the tunnel is missing, the relay reports no host, or nothing answers
+ *    within answerTimeoutMs, timed from the successful relay client connection.
+ * Anything else (sign-in, lookup, connect error, the connect bound) rejects: it shows nothing about another hub.
+ */
+function askHub({ tokenSource, label, port, version, hello, answerTimeoutMs = 5000, connectTimeoutMs = 45000 }) {
+  return new Promise((resolve, reject) => {
+    let settled = false; let conn = null; let answerTimer = null;
+    const done = (err, result) => {
+      if (settled) return;
+      settled = true; clearTimeout(connectTimer); clearTimeout(answerTimer);
+      if (conn) conn.dispose();
+      if (err) reject(err); else resolve(result);
+    };
+    const connectTimer = setTimeout(() => done(new Error(`relay connection timed out after ${Math.round(connectTimeoutMs / 1000)} s`)), connectTimeoutMs);
+    const onConnected = () => {
+      clearTimeout(connectTimer);
+      answerTimer = setTimeout(() => done(null, { noHub: `no answer within ${Math.round(answerTimeoutMs / 1000)} s` }), answerTimeoutMs);
+    };
+    connectClient({ tokenSource, label, port, version, onConnected }).then((c) => {
+      if (settled) { c.dispose(); return; }
+      conn = c;
+      c.stream.on('error', () => {});
+      c.stream.on('close', () => done(new Error('the hub closed the connection without answering')));
+      const write = ndjson(c.stream, (m) => {
+        if (m.type === 'hubInfo' || m.type === 'tookOver') done(null, { answered: true, type: m.type, owner: typeof m.owner === 'string' ? m.owner : null });
+        else if (m.type === 'reject') done(null, { answered: true, type: 'reject', owner: typeof m.owner === 'string' ? m.owner : 'a hub on another Zoo Hub version' });
+      }, () => {}, MAX_LINE);
+      write(hello);
+    }, (e) => { if (e && e.noHub) done(null, { noHub: e.message }); else done(e); });
+  });
+}
+
+module.exports = { TokenSource, managementClient, pickTunnel, findTunnel, ensureHubTunnel, hostTunnel, connectClient, askHub, loadSdk, setSdkForTests };

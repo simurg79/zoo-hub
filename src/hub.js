@@ -30,6 +30,10 @@ class HubRole extends EventEmitter {
     super();
     this.log = o.log; this.port = o.port; this.useTunnel = o.useTunnel !== false; this.tokenSource = o.tokenSource;
     this.tunnelLabel = o.tunnelLabel; this.version = o.version;
+    this.machineLabel = o.machineLabel || null; this.answerTimeoutMs = o.answerTimeoutMs === undefined ? 5000 : o.answerTimeoutMs;
+    this.hostBackoffMs = o.hostBackoffMs === undefined ? 2000 : o.hostBackoffMs;
+    this.connectTimeoutMs = o.connectTimeoutMs || 45000;
+    this.endHosting = null; this.taking = false;
     this.trafficFile = o.trafficFile || path.join(dataDir(), 'traffic.json'); this.traffic = null; this.trafficTimer = null;
     this.minHeartbeatMs = o.minHeartbeatMs === undefined ? 5000 : o.minHeartbeatMs;
     this.notifyConfig = o.notifyConfig || (() => ({ attention: true, done: true }));
@@ -69,7 +73,10 @@ class HubRole extends EventEmitter {
     this.schedulePublish(0);
   }
 
+  get ownedElsewhere() { return this.tunnel.state === 'owned-elsewhere'; }
+
   sweep(wallNow, monoNow) {
+    if (this.ownedElsewhere) { this.model.lastSweep = null; this.model.hubDisconnected = false; return; }
     const wasDisconnected = this.model.hubDisconnected;
     const tunnelOk = !this.useTunnel || this.tunnel.state === 'hosting';
     const tr = this.model.sweep(wallNow, monoNow, tunnelOk);
@@ -119,40 +126,94 @@ class HubRole extends EventEmitter {
 
   setTunnel(p) { this.tunnel = { ...this.tunnel, ...p }; this.schedulePublish(); this.emit('status'); }
 
-  async hostLoop() {
+  /** Ask over the relay whether a hub answers; see tunnel.askHub for the result shapes. */
+  askHub(hello) {
+    return require('./tunnel').askHub({
+      tokenSource: this.tokenSource, label: this.tunnelLabel, port: this.port, version: this.version, hello,
+      answerTimeoutMs: this.answerTimeoutMs, connectTimeoutMs: this.connectTimeoutMs,
+    });
+  }
+
+  /** Probe before every hosting attempt (unless a confirmed takeover just cleared the way); host until the relay drops us. */
+  async hostLoop(skipProbe = false) {
     const tunnel = require('./tunnel');
-    let backoff = 2000;
-    while (!this.stopped && this.role === 'host') {
-      let downSince = null;
+    let backoff = this.hostBackoffMs;
+    const active = () => !this.stopped && this.role === 'host' && !this.ownedElsewhere;
+    while (active()) {
       try {
         this.setTunnel({ state: 'connecting', error: null });
+        if (!skipProbe) {
+          const answer = await this.askHub({ type: 'hello', role: 'probe', schema: SCHEMA });
+          if (!active()) break;
+          if (answer.answered) { this.stepDown(answer.owner, `${answer.owner} already hosts the hub`); break; }
+          this.log.info(`hub: no other hub answers (${answer.noHub}); hosting`);
+        }
+        skipProbe = false;
+        const ended = new Promise((resolve) => { this.endHosting = resolve; });
         this.hostHandle = await tunnel.hostTunnel({
           tokenSource: this.tokenSource, label: this.tunnelLabel, port: this.port, log: this.log, version: this.version,
           onStatus: (s) => {
-            if (s === 'connected') { downSince = null; if (this.tunnel.state !== 'hosting' && this.hostHandle) this.setTunnel({ state: 'hosting' }); }
-            else if (s === 'disconnected' || s === 'connecting') { if (!downSince) downSince = Date.now(); if (this.hostHandle) this.setTunnel({ state: 'reconnecting' }); }
+            if (s !== 'disconnected' || !this.endHosting) return;
+            if (this.tunnel.state === 'hosting') this.setTunnel({ state: 'connecting', error: null });
+            this.endHosting('the relay host connection ended');
           },
         });
-        if (this.stopped || this.role !== 'host') break;
-        backoff = 2000; downSince = null;
+        if (!active()) break;
+        backoff = this.hostBackoffMs;
         this.setTunnel({ state: 'hosting', tunnelId: this.hostHandle.tunnelId, error: null });
         this.log.info(`hub: hosting private tunnel ${this.hostHandle.tunnelId}`);
-        // Watchdog: if the SDK has not restored the host connection after 60 s, rebuild it.
-        while (!this.stopped && this.role === 'host') {
-          await sleep(5000);
-          if (downSince && Date.now() - downSince > 60000) { this.log.warn('hub: tunnel host connection lost for 60 s; reconnecting'); break; }
-        }
+        const why = await ended;
+        if (!active()) break;
+        this.log.warn(`hub: ${why}; checking for another hub before hosting again`);
       } catch (e) {
-        if (this.stopped) break;
+        if (!active()) break;
         this.setTunnel({ state: 'error', error: e.message });
         this.log.warn(`hub: could not host the tunnel: ${e.message}; retrying in ${Math.round(backoff / 1000)} s`);
       } finally {
+        this.endHosting = null;
         if (this.hostHandle) { this.hostHandle.dispose(); this.hostHandle = null; }
       }
-      if (this.stopped || this.role !== 'host') break;
+      if (!active()) break;
       await sleep(backoff);
       backoff = Math.min(backoff * 2, 60000);
     }
+  }
+
+  /** Another computer hosts: show only its name and send this computer's uplinks to the relay. */
+  stepDown(owner, why) {
+    if (this.role !== 'host') return;
+    this.log.warn(`hub: ${why}; this computer does not host the hub until you take over`);
+    if (this.endHosting) this.endHosting('stepped down');
+    if (this.hostHandle) { this.hostHandle.dispose(); this.hostHandle = null; }
+    this.model = new HubModel({ minHeartbeatMs: this.minHeartbeatMs });
+    this.pending.clear();
+    for (const s of this.owners.values()) s.destroy();
+    this.owners.clear();
+    this.setTunnel({ state: 'owned-elsewhere', owner: owner || 'another computer', tunnelId: null, error: null });
+  }
+
+  /**
+   * After the user confirms. Results:
+   * 1. 'sent': a viewer passed it to the host window.
+   * 2. 'already' / 'busy': hosting, or a hosting attempt is under way; nothing changes.
+   * 3. 'hosting': the old hub answered tookOver or no hub answered; this hub hosts at once.
+   * 4. Error: the relay could not be reached; still not hosting.
+   */
+  async takeOver() {
+    if (this.role === 'viewer') { if (this.viewerWrite) this.viewerWrite({ type: 'takeOver' }); return 'sent'; }
+    if (this.role !== 'host' || !this.useTunnel) return 'busy';
+    if (this.tunnel.state === 'hosting') return 'already';
+    if (!this.ownedElsewhere || this.taking) return 'busy';
+    this.taking = true;
+    try {
+      const answer = await this.askHub({ type: 'hello', role: 'takeOver', schema: SCHEMA, by: this.machineLabel });
+      if (this.stopped || this.role !== 'host' || !this.ownedElsewhere) return 'busy';
+      this.log.info(`hub: taking over the hub (${answer.answered ? `${answer.owner || 'old hub'} answered ${answer.type}` : answer.noHub})`);
+      this.model = new HubModel({ minHeartbeatMs: this.minHeartbeatMs });
+      this.setTunnel({ state: 'connecting', owner: null, error: null });
+      this.hostLoop(true).catch((e) => this.log.error(`hub: tunnel loop stopped: ${(e && e.stack) || e}`));
+      return 'hosting';
+    } finally { this.taking = false; }
   }
 
   reject(sock, write, m) {
@@ -178,6 +239,15 @@ class HubRole extends EventEmitter {
       if (!kind) {
         if (m.type !== 'hello') { sock.destroy(); return; }
         if (m.schema !== SCHEMA) { kind = 'rejected'; this.reject(sock, write, m); return; }
+        if (m.role === 'probe' || m.role === 'takeOver') {
+          kind = 'rejected';
+          if (this.tunnel.state !== 'hosting') { sock.destroy(); return; }
+          if (m.role === 'probe') write({ type: 'hubInfo', owner: this.machineLabel });
+          else { write({ type: 'tookOver' }); this.stepDown(typeof m.by === 'string' ? m.by : null, `${m.by || 'another computer'} took over the hub`); }
+          sock.end();
+          setTimeout(() => sock.destroy(), 1000).unref();
+          return;
+        }
         if (m.role === 'viewer') {
           kind = 'viewer'; this.viewers.add(write);
           write({ type: 'welcome', schema: SCHEMA, hubVersion: this.version });
@@ -185,6 +255,13 @@ class HubRole extends EventEmitter {
           return;
         }
         if (m.role === 'uplink' && typeof m.machineId === 'string' && m.machineId) {
+          if (this.ownedElsewhere) {
+            kind = 'rejected';
+            write({ type: 'reject', reason: 'notOwner', owner: this.tunnel.owner });
+            sock.end();
+            setTimeout(() => sock.destroy(), 1000).unref();
+            return;
+          }
           kind = 'uplink'; machineId = m.machineId;
           // Only relay traffic counts; the hello itself arrived before we knew.
           relayed = m.via === 'tunnel';
@@ -204,7 +281,11 @@ class HubRole extends EventEmitter {
         return;
       }
       if (kind === 'rejected') return;
-      if (kind === 'viewer') { if (m.type === 'forget' && typeof m.machineId === 'string') this.forget(m.machineId); return; }
+      if (kind === 'viewer') {
+        if (m.type === 'forget' && typeof m.machineId === 'string') this.forget(m.machineId);
+        else if (m.type === 'takeOver') this.takeOver().catch((e) => this.log.warn(`hub: take over failed: ${e.message}`));
+        return;
+      }
       if (this.owners.get(machineId) !== sock) return; // superseded stream: ignore
       let tr = [];
       if (m.type === 'ping') { write({ type: 'pong', id: m.id, hubTime: now }); tr = this.model.heartbeat(machineId, now); }
@@ -212,6 +293,7 @@ class HubRole extends EventEmitter {
       else if (m.type === 'window') tr = this.model.window(machineId, m, m.clockOffsetMs, now);
       else if (m.type === 'windowGone') tr = this.model.windowGone(machineId, m.windowId, now);
       else if (m.type === 'diskOmitted') tr = this.model.omitted(machineId, m.omitted, now);
+      else if (m.type === 'signIn') tr = this.model.signIn(machineId, m.needed === true, now);
       if (tr.length) this.onTransitions(tr);
       if (m.type !== 'ping' || tr.length) this.schedulePublish();
     }, (e) => this.log.warn(`hub: message handling failed: ${e.message}`));
@@ -337,6 +419,7 @@ class HubRole extends EventEmitter {
     this.stopped = true;
     clearTimeout(this.retryTimer); clearInterval(this.sweepTimer); clearTimeout(this.publishTimer); clearInterval(this.trafficTimer);
     if (this.traffic) this.traffic.save();
+    if (this.endHosting) this.endHosting('stopped');
     if (this.hostHandle) { this.hostHandle.dispose(); this.hostHandle = null; }
     for (const s of this.sockets) s.destroy();
     this.sockets.clear(); this.owners.clear(); this.viewers.clear(); this.pending.clear();
