@@ -311,12 +311,23 @@ class HubRole extends EventEmitter {
     return out;
   }
 
+  /** Windows whose Roo API went silent while their task files kept changing. */
+  silentWindows() {
+    if (!this.model) return [];
+    const out = [];
+    for (const m of this.model.toJSON()) {
+      for (const w of m.windows) if (w.apiSilent) out.push({ machine: machineName(m), workspace: w.workspace });
+    }
+    return out;
+  }
+
   status() {
     const s = { role: this.role, tunnel: this.tunnel, incompatible: this.incompatible };
     if (this.model) {
       s.machines = this.model.toJSON().map((m) => ({ label: m.label, status: m.status, online: m.online, windows: m.windows.length, tasks: m.windows.reduce((n, w) => n + w.tasks.length, 0) }));
       s.rejected = [...this.rejected.values()];
       s.outdatedWindows = this.outdatedWindows();
+      s.silentWindows = this.silentWindows();
       if (this.traffic) s.traffic = this.traffic.text();
     }
     return s;

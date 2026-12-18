@@ -177,9 +177,12 @@ function completionSummary(msgs) {
 function savedState(messages, history, fileMtimeMs, now = Date.now(), opts = {}) {
   const runningWindowMs = opts.runningWindowMs || 10 * 60000;
   const askGraceMs = opts.askGraceMs === undefined ? 30000 : opts.askGraceMs;
+  // Writes at or before a closed window's cutoff (its shutdown save included) are not activity.
+  const closed = typeof opts.runningAfter === 'number' && fileMtimeMs <= opts.runningAfter;
   const h = history || {};
   const msgs = Array.isArray(messages) ? messages : [];
   const base = stateFromMessages(msgs, fileMtimeMs, now, runningWindowMs);
+  if (closed && base.state === State.Running) base.state = State.Unknown;
   if (h.status === 'completed') return { ...base, state: State.Done, detail: completionSummary(msgs), recheckAt: null };
   if (h.status === 'delegated' || (typeof h.awaitingChildId === 'string' && h.awaitingChildId)) return { ...base, state: State.WaitingSubtask, detail: null, recheckAt: null };
   let last = null; let outputAfter = false;
@@ -189,7 +192,7 @@ function savedState(messages, history, fileMtimeMs, now = Date.now(), opts = {})
     if (m.type === 'ask' && NON_BLOCKING_ASKS.has(m.ask)) { outputAfter = true; continue; }
     last = m; break;
   }
-  const recent = now - fileMtimeMs <= runningWindowMs;
+  const recent = !closed && now - fileMtimeMs <= runningWindowMs;
   const runningCheck = recent ? fileMtimeMs + runningWindowMs + 1000 : null;
   if (last && last.type === 'ask' && INTERACTIVE_ASKS.has(last.ask)) {
     const tool = askTool(last);
@@ -204,13 +207,4 @@ function savedState(messages, history, fileMtimeMs, now = Date.now(), opts = {})
   return { ...base, recheckAt: base.state === State.Running ? runningCheck : null };
 }
 
-/** Merge reports for the same task from API and disk; API wins, otherwise the newest. */
-function mergeReports(a, b) {
-  if (!a) return b;
-  if (!b) return a;
-  if (a.source === 'api' && b.source !== 'api') return a;
-  if (b.source === 'api' && a.source !== 'api') return b;
-  return (b.stateSince || 0) > (a.stateSince || 0) ? b : a;
-}
-
-module.exports = { State, ATTENTION, RUNNING_EVENTS, classifyAsk, newTask, askDetail, applyEvent, stateFromMessages, savedState, mergeReports, cleanTitle, followupDelayMs, hasSuggestion, reportSignature };
+module.exports = { State, ATTENTION, RUNNING_EVENTS, classifyAsk, newTask, askDetail, applyEvent, stateFromMessages, savedState, cleanTitle, followupDelayMs, hasSuggestion, reportSignature };

@@ -247,3 +247,50 @@ test('activate(): a WSL workspace-host window reports but refuses hub commands',
     assert.match(vscode.__state.messages[0][1], /This machine \(WSL Ubuntu\)/);
   } finally { ext.deactivate(); vscode.env.remoteName = undefined; delete process.env.WSL_DISTRO_NAME; }
 });
+
+test('activate(): a silent Roo watcher carries apiSilent on the wire and reports it in zooHub.status', async () => {
+  const { api, globalStorage, ctx } = setup();
+  if (isWindows) fs.writeFileSync(path.join(process.env.LOCALAPPDATA, 'ZooHub', 'hub.enabled'), 'test');
+  const { RooWatcher } = require('../src/roo');
+  const origStart = RooWatcher.prototype.start;
+  RooWatcher.prototype.start = function (...args) {
+    this.savedCheckMs = 50;
+    this.silenceAfterMs = 100;
+    return origStart.apply(this, args);
+  };
+  const ext = require('../src/extension');
+  try {
+    await ext.activate(ctx());
+    await until(() => vscode.__state.commands.has('zooHub.status'), 2000, 'commands');
+    api.emit('taskStarted', 'silent1');
+    const taskDir = path.join(globalStorage, 'rooveterinaryinc.roo-cline', 'tasks', 'silent1');
+    fs.mkdirSync(taskDir, { recursive: true });
+    fs.writeFileSync(path.join(taskDir, 'history_item.json'), JSON.stringify({ status: 'active' }));
+    const messagesFile = path.join(taskDir, 'ui_messages.json');
+    fs.writeFileSync(messagesFile, JSON.stringify([{ ts: Date.now(), type: 'say', say: 'text', text: 'Silent API task' }]));
+    const future = new Date(Date.now() + 500);
+    fs.utimesSync(messagesFile, future, future);
+
+    if (isWindows) {
+      await until(() => vscode.__state.contexts['zooHub.hubEnabled'] === true, 2000, 'hub context set');
+      const provider = vscode.__state.treeProviders['zooHub.tasks'];
+      const treeText = () => JSON.stringify(provider.getChildren().map((r) => [r.item.label, (r.children || []).map((w) => [w.item.label, w.item.description])]));
+      await until(() => /Roo API silent · from saved task files/.test(treeText()), 5000, 'silent window reached hub tree');
+    }
+
+    let statusSeen = false;
+    await until(async () => {
+      vscode.__state.messages.length = 0;
+      await vscode.commands.executeCommand('zooHub.status');
+      statusSeen = vscode.__state.messages.some(([, text]) => /Roo Code here: .*, Roo API silent/.test(text));
+      return statusSeen;
+    }, 3000, 'zooHub.status reports own Roo API silent');
+    assert.ok(statusSeen, JSON.stringify(vscode.__state.messages));
+    if (isWindows) {
+      assert.ok(vscode.__state.messages.some(([, text]) => /Roo API silent: /.test(text)), JSON.stringify(vscode.__state.messages));
+    }
+  } finally {
+    ext.deactivate();
+    RooWatcher.prototype.start = origStart;
+  }
+});

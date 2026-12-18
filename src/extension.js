@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { Logger, dataDir } = require('./log');
-const { RooWatcher, rooTasksDir } = require('./roo');
+const { RooWatcher, resolveRooTasksDir } = require('./roo');
 const { MachineLink } = require('./uplink');
 const { HubRole } = require('./hub');
 const { TokenSource } = require('./tunnel');
@@ -125,11 +125,16 @@ async function activate(context) {
   // Beacon: every supported window, even without Roo's API.
   const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
   const workspace = (folder && folder.uri && folder.uri.fsPath) || vscode.workspace.name || null;
-  r.roo = new RooWatcher({ log, tasksDir: rooTasksDir(context) });
+  const tasksDir = await resolveRooTasksDir(context, log);
+  if (r.stopped) return;
+  r.roo = new RooWatcher({ log, tasksDir });
   r.link = new MachineLink({
-    log, pipe: localEndpoint('uplink'), identity, diskDir: rooTasksDir(context),
+    log, pipe: localEndpoint('uplink'), identity, diskDir: tasksDir,
     diskOptions: { followupSettings: () => r.roo.followupSettings() },
-    getOwnWindow: () => ({ windowId, workspace, rooVersion: r.roo.rooVersion, zooHubVersion: version, tasks: r.roo.api ? r.roo.snapshot() : [] }),
+    getOwnWindow: () => ({
+      windowId, workspace, rooVersion: r.roo.rooVersion, zooHubVersion: version, tasks: r.roo.api ? r.roo.snapshot() : [],
+      ...(r.roo.apiSilent ? { apiSilent: true } : {}),
+    }),
     hubOptions: { port, useTunnel, tokenSource, tunnelLabel, heartbeatMs, version, wslDistro },
   });
   r.link.start();
@@ -174,7 +179,7 @@ async function activate(context) {
   reg('zooHub.showLog', () => channel.show());
   reg('zooHub.status', () => {
     const lines = [];
-    lines.push(`Roo Code here: ${r.roo && r.roo.api ? `${r.roo.rooVersion || '?'}, ${r.roo.tasks.size} task(s)` : 'not found'}`);
+    lines.push(`Roo Code here: ${r.roo && r.roo.api ? `${r.roo.rooVersion || '?'}, ${r.roo.tasks.size} task(s)${r.roo.apiSilent ? ', Roo API silent' : ''}` : 'not found'}`);
     if (r.link) {
       const s = r.link.status();
       lines.push(`This machine${role.wsl ? ` (WSL ${wslDistro || '?'})` : ''}: ${s.role}${s.hub ? `, hub connection ${s.hub.state}${s.hub.via ? ` via ${s.hub.via}` : ''}${s.hub.lastError ? ` (${s.hub.lastError})` : ''}` : ''}`);
@@ -185,6 +190,7 @@ async function activate(context) {
       if (s.rejected && s.rejected.length) lines.push(`Rejected (protocol schema differs from ${SCHEMA}): ${s.rejected.map((p) => `${p.name} schema ${p.schema === undefined ? '?' : p.schema}, Zoo Hub ${p.version || '?'}`).join('; ')}`);
       if (s.role === 'viewer') lines.push('Rejected peers and windows needing a reload: run this in the window that hosts the hub');
       if (s.traffic) lines.push(s.traffic);
+      if (s.silentWindows && s.silentWindows.length) lines.push(`Roo API silent: ${s.silentWindows.map((w) => `${w.machine} · ${w.workspace || '(no folder)'}`).join('; ')}`);
       if (s.outdatedWindows) {
         lines.push(s.outdatedWindows.length
           ? `Windows needing a reload (not on Zoo Hub ${version}): ${s.outdatedWindows.map((w) => `${w.machine} · ${w.workspace || '(no folder)'} (${w.version})`).join('; ')}. Windows not seen yet are not listed`
