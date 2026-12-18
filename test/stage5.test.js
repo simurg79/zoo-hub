@@ -261,6 +261,34 @@ test('running window: the uplink sets a cutoff after a live member closes, unles
   assert.equal(calls.length, 1, 'another live window on the folder prevents the cutoff');
 });
 
+test('running window: scheduleClosure cutoff never falls below scheduled time + closureDelayMs', async (context) => {
+  const link = new MachineLink({ log: quiet, closureDelayMs: 20, identity: {} });
+  const calls = [];
+  link.disk = { folderClosed: async (workspace, cutoff) => calls.push([workspace, cutoff]), stop() {} };
+  const origDateNow = Date.now;
+  let fakeNow = 1000;
+  Date.now = () => fakeNow;
+  context.after(() => {
+    Date.now = origDateNow;
+    link.stop();
+  });
+
+  // Timer fires while wall clock is still before scheduled time + closureDelayMs.
+  link.scheduleClosure('/early');
+  fakeNow = 1015;
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], ['/early', 1020]);
+
+  // Timer fires after wall clock has passed scheduled time + closureDelayMs.
+  fakeNow = 2000;
+  link.scheduleClosure('/late');
+  fakeNow = 2050;
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1], ['/late', 2050]);
+});
+
 test('running window: closing a real member socket sets cutoff only with rooVersion and ignores shutdown writes within closureDelayMs', async (context) => {
   const dir = tmp('zoohub-s5-pipe-');
   const tasksDir = path.join(dir, 'tasks');

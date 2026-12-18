@@ -1,5 +1,5 @@
 'use strict';
-require('../testlib/hook');
+const { until } = require('../testlib/hook');
 const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs'); const os = require('os'); const path = require('path');
@@ -244,4 +244,19 @@ test('saved task files: a status change written only to history_item.json is pic
     assert.ok(await changed);
     assert.equal(d.tasks.get('g1').t.state, 'done');
   } finally { d.stop(); }
+});
+
+test('testlib until(): awaits async predicates until truthy and times out when falsy', async () => {
+  let attempts = 0;
+  const resolved = await until(async () => {
+    attempts += 1;
+    return attempts >= 3 ? 'ready' : false;
+  }, 1000, 'async truthy');
+  assert.equal(resolved, 'ready');
+  assert.equal(attempts, 3);
+
+  await assert.rejects(
+    () => until(async () => false, 80, 'async timeout'),
+    /timed out waiting for: async timeout/,
+  );
 });
