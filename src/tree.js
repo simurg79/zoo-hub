@@ -27,6 +27,12 @@ function buildTree(state, aliases, now = Date.now()) {
     node.item.command = { command: 'zooHub.takeOverHub', title: 'Take over the hub' };
     return [node];
   }
+  if (state.tunnel && state.tunnel.state === 'conflict') {
+    const node = infoNode(oneLine(state.tunnel.error || 'Automatic hub recovery stopped', 200), 'warning', 'info:conflict');
+    node.item.tooltip = 'Run "Zoo Hub: Take over the hub" once only one computer should host the hub.';
+    node.item.command = { command: 'zooHub.takeOverHub', title: 'Take over the hub' };
+    return [node];
+  }
   const out = [];
   if (state.hubDisconnected) out.push(infoNode('Hub disconnected: machine status is paused until the hub can check again', 'debug-disconnect', 'info:hub-disconnected'));
   const t = state.tunnel || {};
@@ -157,6 +163,7 @@ const ownerText = (tunnel) => `Hub runs on ${tunnel.owner || 'another computer'}
 function statusText(state) {
   if (!state) return { text: '$(loading~spin) Zoo Hub', tooltip: 'Zoo Hub is starting', attn: 0 };
   if (state.tunnel && state.tunnel.state === 'owned-elsewhere') return { text: `$(debug-disconnect) ${ownerText(state.tunnel)}`, tooltip: `Zoo Hub: ${ownerText(state.tunnel)}`, attn: 0 };
+  if (state.tunnel && state.tunnel.state === 'conflict') return { text: '$(warning) Zoo Hub: hub conflict', tooltip: `Zoo Hub: ${state.tunnel.error || 'automatic hub recovery stopped'}`, attn: 0 };
   if (state.incompatible) return { text: '$(warning) Zoo Hub', tooltip: `Zoo Hub: incompatible hub version (${oneLine(state.incompatible, 120)})`, attn: 0 };
   let attn = 0; let offline = 0;
   const machines = state.machines || [];

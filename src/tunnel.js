@@ -115,15 +115,35 @@ async function ensureHubTunnel(client, label, port, log) {
   return t;
 }
 
+/** SshDisconnectReason.tooManyConnections: the relay closed this host because another host connected. */
+const TOO_MANY_CONNECTIONS = 12;
+
+/** onStatus(status, previousStatus, disconnectReason); dispose() resolves once the SDK has released this host's endpoint. */
 async function hostTunnel({ tokenSource, label, port, log, version, onStatus }) {
   const { TunnelRelayTunnelHost } = loadSdk().conns;
   const client = managementClient(tokenSource, version);
   const t = await ensureHubTunnel(client, label, port, log);
   const host = new TunnelRelayTunnelHost(client);
-  host.connectionStatusChanged((e) => { try { if (onStatus) onStatus(e.status, e.previousStatus); } catch { /* ignore */ } });
+  host.connectionStatusChanged((e) => { try { if (onStatus) onStatus(e.status, e.previousStatus, host.disconnectReason); } catch { /* ignore */ } });
   // Every return to hosting must pass the hub's probe, so the SDK must not restore a dropped host by itself.
   try { await host.connect(t, { enableReconnect: false }); } catch (e) { try { host.dispose(); } catch { /* ignore */ } throw e; }
-  return { tunnelId: `${t.tunnelId}.${t.clusterId}`, dispose: () => { try { host.dispose(); } catch { /* ignore */ } } };
+  const dispose = () => Promise.resolve().then(() => host.dispose())
+    .catch((e) => { if (log) log.warn(`hub: releasing the relay endpoint failed: ${(e && e.message) || e}`); });
+  return { tunnelId: `${t.tunnelId}.${t.clusterId}`, dispose };
+}
+
+/** Delete every endpoint on the hub tunnel, including a stale one left by a hub that exited without releasing it. */
+async function clearEndpoints({ tokenSource, label, version, log }) {
+  const { TunnelAccessScopes } = loadSdk().contracts;
+  const client = managementClient(tokenSource, version);
+  const t = await findTunnel(client, label, [TunnelAccessScopes.Host], log);
+  if (!t) return 0;
+  let removed = 0;
+  for (const endpoint of t.endpoints || []) {
+    await client.deleteTunnelEndpoints(t, endpoint.id, { tokenScopes: [TunnelAccessScopes.Host] });
+    removed++;
+  }
+  return removed;
 }
 
 const NO_HOST = /No hosts are currently accepting connections/i;
@@ -171,7 +191,12 @@ function askHub({ tokenSource, label, port, version, hello, answerTimeoutMs = 50
       if (conn) conn.dispose();
       if (err) reject(err); else resolve(result);
     };
-    const connectTimer = setTimeout(() => done(new Error(`relay connection timed out after ${Math.round(connectTimeoutMs / 1000)} s`)), connectTimeoutMs);
+    // A single stale endpoint makes the relay client hang, so callers treat connectTimeout as a possible stale endpoint.
+    const connectTimer = setTimeout(() => {
+      const e = new Error(`relay connection timed out after ${Math.round(connectTimeoutMs / 1000)} s`);
+      e.connectTimeout = true;
+      done(e);
+    }, connectTimeoutMs);
     const onConnected = () => {
       clearTimeout(connectTimer);
       answerTimer = setTimeout(() => done(null, { noHub: `no answer within ${Math.round(answerTimeoutMs / 1000)} s` }), answerTimeoutMs);
@@ -190,4 +215,7 @@ function askHub({ tokenSource, label, port, version, hello, answerTimeoutMs = 50
   });
 }
 
-module.exports = { TokenSource, managementClient, pickTunnel, findTunnel, ensureHubTunnel, hostTunnel, connectClient, askHub, loadSdk, setSdkForTests };
+module.exports = {
+  TokenSource, managementClient, pickTunnel, findTunnel, ensureHubTunnel, hostTunnel, clearEndpoints, connectClient, askHub,
+  loadSdk, setSdkForTests, TOO_MANY_CONNECTIONS,
+};

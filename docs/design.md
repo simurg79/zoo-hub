@@ -292,6 +292,11 @@ One VS Code extension ("Zoo Hub") with two roles:
   - raises toasts
 
   Other windows on the hub computer show the same state. If the hosting window closes, another window takes over.
+
+  A hosting computer leaves an empty `hub-owner` file in `%LOCALAPPDATA%\ZooHub`. If the relay connection then
+  times out because a crashed hub left a stale endpoint, only a computer with that file removes the endpoints and
+  hosts. *Take over the hub* works from any non-hosting state and also removes leftover endpoints. Two displacements
+  by another host within 5 minutes stop automatic recovery (state `conflict`) until the user takes over.
 - **Machine identity:** a random id kept in `%LOCALAPPDATA%\ZooHub\machine-id`, combined with the host name. The label is the machine's VS Code tunnel name (devbox-b, desk-c, devbox-a), falling back to the host name.
 - **Scripts:**
   - `scripts/install.ps1` checks every file against `MANIFEST.txt` (SHA-256), installs dependencies, packages the extension, installs it into desktop VS Code (not the tunnel's remote CLI), and takes optional `-Hub` and `-NewWindow` switches.
