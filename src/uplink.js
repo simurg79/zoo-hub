@@ -4,7 +4,7 @@ const { performance } = require('perf_hooks');
 const fs = require('fs');
 const crypto = require('crypto');
 const { EventEmitter } = require('events');
-const { SCHEMA, MAX_LINE, LOCAL_MAX_LINE, ndjson, fitWindow, median, pushCapped } = require('./protocol');
+const { SCHEMA, MAX_LINE, LOCAL_MAX_LINE, ndjson, fitWindow, addRoute, median, pushCapped } = require('./protocol');
 const { ATTENTION, reportSignature } = require('./state');
 
 const INCOMPATIBLE_RETRY_MS = 5 * 60000;
@@ -183,6 +183,8 @@ class HubLink extends EventEmitter {
           const clockOffsetMs = median(this.offsets);
           write({ type: 'machineSync', windows: inline, windowIds: all.map((w) => w.windowId), omitted: this.getOmitted(), clockOffsetMs });
           for (const w of rest) write({ ...w, type: 'window', clockOffsetMs });
+        } else if (m.type === 'answer' && welcomed && typeof m.id === 'string') {
+          this.emit('answer', m);
         } else if (m.type === 'pong') {
           lastPong = Date.now();
           const t0 = pending.get(m.id);
@@ -214,6 +216,7 @@ class HubLink extends EventEmitter {
     });
   }
 
+  sendAnswerResult(result) { if (this.write) this.write({ ...result, type: 'answerResult' }); }
   sendWindow(w) { if (this.write) this.write({ ...w, type: 'window', clockOffsetMs: median(this.offsets) }); }
   sendGone(windowId) { if (this.write) this.write({ type: 'windowGone', windowId }); }
   sendOmitted(omitted) { if (this.write) this.write({ type: 'diskOmitted', omitted }); }
@@ -235,6 +238,8 @@ class MachineLink extends EventEmitter {
   constructor(o) {
     super();
     this.log = o.log; this.pipe = o.pipe; this.identity = o.identity; this.getOwnWindow = o.getOwnWindow; this.hubOptions = o.hubOptions;
+    this.answerOwn = o.answerOwn || (() => Promise.resolve({ outcome: 'refused', reason: 'Roo in this window cannot be answered from the hub.', code: null }));
+    this.answerRoutes = new Map(); this.memberByWindow = new Map();
     this.role = 'starting'; this.stopped = false; this.server = null; this.memberSock = null; this.memberWrite = null;
     this.windows = new Map(); this.hub = null; this.retryTimer = null; this.members = new Set(); this.warmTimer = null;
     this.diskDir = o.diskDir || null; this.disk = null; this.diskJson = new Map(); this.diskTimer = null;
@@ -305,11 +310,16 @@ class MachineLink extends EventEmitter {
     });
     sock.once('connect', () => {
       joined = true; this.role = 'member'; this.memberSock = sock;
-      this.memberWrite = ndjson(sock, (m) => {
+      const memberWrite = ndjson(sock, (m) => {
+        if (m.type === 'answer' && typeof m.id === 'string') {
+          this.runOwn(m, (result) => memberWrite({ ...result, type: 'answerResult' }));
+          return;
+        }
         if (m.type !== 'link' || typeof m.state !== 'string') return;
         this.memberLink = { state: m.state, detail: typeof m.detail === 'string' ? m.detail : null };
         this.emit('status');
       });
+      this.memberWrite = memberWrite;
       this.log.info('machine uplink: another VS Code window carries this machine\'s connection; sending tasks through it');
       this.warmToken();
       const alive = () => { if (this.memberWrite) this.memberWrite({ type: 'alive', heartbeatMs: this.heartbeatMs() }); };
@@ -345,10 +355,28 @@ class MachineLink extends EventEmitter {
     this.log.info('machine uplink: this window carries this machine\'s connection to the hub');
     this.hub = new HubLink({ ...this.hubOptions, log: this.log, identity: this.identity, getWindows: () => [...this.windows.values()], getOmitted: () => this.omitted });
     this.hub.on('status', () => { this.broadcastLink(); this.emit('status'); });
+    this.hub.on('answer', (m) => this.routeAnswer(m));
     this.hub.start();
     if (this.diskDir) this.startDisk();
     this.staleTimer = setInterval(() => this.checkStale(performance.now()), 1000);
     this.emit('status');
+  }
+
+  /** Answer with this window's own watcher; replies with the same request id. */
+  runOwn(m, reply) {
+    const done = (r) => reply({ id: m.id, outcome: r.outcome, reason: r.reason || null, code: r.code || null });
+    Promise.resolve().then(() => this.answerOwn(m)).then(done, (e) => done({ outcome: 'failed', reason: `answering failed: ${e && e.message}` }));
+  }
+
+  /** From the hub stream: answer here when this window owns the task, else pass it to the member window (B2). */
+  routeAnswer(m) {
+    const reply = (r) => { if (this.hub) this.hub.sendAnswerResult(r); };
+    const own = this.getOwnWindow();
+    if (own && own.windowId === m.windowId) { this.runOwn(m, reply); return; }
+    const member = this.memberByWindow.get(m.windowId);
+    if (!member) { reply({ id: m.id, outcome: 'failed', reason: 'That VS Code window is no longer connected.', code: null }); return; }
+    addRoute(this.answerRoutes, m.id, member);
+    member({ type: 'answer', id: m.id, machineId: m.machineId, windowId: m.windowId, taskId: m.taskId, ask: m.ask, askTs: m.askTs, decision: m.decision, text: m.text });
   }
 
   /** Three missed check-ins mark a window stale, but only after its first `alive`. */
@@ -434,6 +462,12 @@ class MachineLink extends EventEmitter {
     sock.on('error', () => {});
     const write = ndjson(sock, (m) => {
       if (m.type === 'retry') { if (this.hub) this.hub.resetBackoff(); return; }
+      if (m.type === 'answerResult') {
+        if (typeof m.id !== 'string' || this.answerRoutes.get(m.id) !== write) { this.log.warn('dropped an answer result from a window that was not asked'); return; }
+        this.answerRoutes.delete(m.id);
+        if (this.hub) this.hub.sendAnswerResult({ id: m.id, outcome: m.outcome, reason: m.reason, code: m.code });
+        return;
+      }
       if (m.type === 'alive') {
         const hb = typeof m.heartbeatMs === 'number' && Number.isFinite(m.heartbeatMs) ? m.heartbeatMs : DEFAULT_HEARTBEAT_MS;
         checkIn.intervalMs = Math.min(MAX_HEARTBEAT_MS, Math.max(this.minHeartbeatMs, hb));
@@ -442,7 +476,7 @@ class MachineLink extends EventEmitter {
       // Members fit their own windows; forward them as received.
       if (m.type === 'window' && typeof m.windowId === 'string') {
         const { type, clockOffsetMs, stale, ...w } = m; // eslint-disable-line no-unused-vars
-        checkIn.windowId = w.windowId; this.windows.set(w.windowId, w);
+        checkIn.windowId = w.windowId; this.windows.set(w.windowId, w); this.memberByWindow.set(w.windowId, write);
         if (this.hub) this.hub.sendWindow(w);
         this.scheduleDisk();
       } else if (m.type === 'alive') {
@@ -454,7 +488,9 @@ class MachineLink extends EventEmitter {
     write({ type: 'link', ...this.link() });
     sock.on('close', () => {
       this.members.delete(sock); this.checkIns.delete(sock); this.memberWrites.delete(write);
+      for (const [id, route] of this.answerRoutes) if (route === write) this.answerRoutes.delete(id);
       const wid = checkIn.windowId;
+      if (wid && this.memberByWindow.get(wid) === write) this.memberByWindow.delete(wid);
       const closing = wid && this.windows.get(wid);
       if (wid && this.windows.delete(wid) && this.hub) this.hub.sendGone(wid);
       if (closing && closing.rooVersion) this.scheduleClosure(closing.workspace);

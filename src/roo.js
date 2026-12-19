@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
 const { State, RUNNING_EVENTS, newTask, applyEvent, savedState, cleanTitle, followupDelayMs, askDetail, askSuggestions } = require('./state');
+const { APPROVAL_ASKS } = require('./model');
 const { readMessages } = require('./history');
 
 const ROO_EXTENSION_ID = 'RooVeterinaryInc.roo-cline';
@@ -152,7 +153,7 @@ class RooWatcher extends EventEmitter {
     const t = this.tasks.get(taskId);
     if (!fresh || !t || this.disposed) return false;
     if (!fresh.parentTaskId) fresh.parentTaskId = t.parentTaskId;
-    const shown = (x) => JSON.stringify([x.state, x.detail, x.suggestions || null, x.title, x.stateSince, x.parentTaskId, x.alertAfter || null, x.source]);
+    const shown = (x) => JSON.stringify([x.state, x.detail, x.suggestions || null, x.ask || null, x.askTs ?? null, x.title, x.stateSince, x.parentTaskId, x.alertAfter || null, x.source]);
     const changed = shown(fresh) !== shown(t);
     this.tasks.set(taskId, fresh);
     return changed;
@@ -310,8 +311,48 @@ class RooWatcher extends EventEmitter {
     const delay = followupDelayMs(this.followupSettings(), m);
     if (delay === null) return false;
     t.state = State.NeedsAnswer; t.stateSince = now; t.detail = askDetail(m); t.suggestions = askSuggestions(m);
+    t.ask = 'followup'; t.askTs = t.pendingAskTs;
     t.alertAfter = now + delay + ALERT_MARGIN_MS;
     return true;
+  }
+
+  /**
+   * Deliver a hub answer to Roo after checking it still targets the exact pending ask (B4).
+   * Resolves to { outcome: 'delivered' | 'refused' | 'failed', reason, code }.
+   * The check, the answered mark and the answerAsk call share one turn so two hub windows cannot both pass.
+   */
+  answer(request) {
+    const refuse = (reason, code = null) => Promise.resolve({ outcome: 'refused', reason, code });
+    if (!this.api || this.apiSilent) return refuse('Roo in this window is not reporting live right now; answer in Roo.');
+    if (typeof this.api.answerAsk !== 'function') return refuse('Roo in this window cannot be answered from the hub.');
+    const t = this.tasks.get(request.taskId);
+    if (!t || !this.chainIds().includes(request.taskId) || t.source !== 'api') return refuse('This task is no longer live in that window.');
+    // pendingAskTs and lastAsk can already name a newer ask whose lifecycle event has not arrived yet.
+    if ((t.state !== State.NeedsAnswer && t.state !== State.NeedsApproval) || typeof request.askTs !== 'number'
+      || t.ask !== request.ask || t.askTs !== request.askTs || t.lastAsk !== request.ask || t.pendingAskTs !== request.askTs) {
+      return refuse('This question or approval was already resolved or replaced by a newer one.');
+    }
+    const fits = request.decision === 'answer' ? t.ask === 'followup'
+      : ['approve', 'reject', 'feedback'].includes(request.decision) && APPROVAL_ASKS.has(t.ask);
+    if (!fits) return refuse('This answer does not fit the pending request.');
+    if (t.answeredTs === t.askTs) return refuse('This was already answered from another hub window.');
+    const text = typeof request.text === 'string' ? request.text : '';
+    const call = request.decision === 'approve' ? ['approve', text.trim() ? text : undefined]
+      : request.decision === 'reject' ? ['deny', text.trim() ? text : undefined] : ['message', text];
+    t.answeredTs = t.askTs;
+    const unmark = () => { if (t.answeredTs === request.askTs) t.answeredTs = null; };
+    let pending;
+    try { pending = Promise.resolve(this.api.answerAsk(request.taskId, call[0], call[1])); } catch (e) { pending = Promise.reject(e); }
+    return pending.then((result) => {
+      if (result && result.ok === true) return { outcome: 'delivered', reason: null, code: null };
+      unmark();
+      const error = (result && result.error) || {};
+      return { outcome: 'refused', reason: `Roo refused the answer: ${error.message || 'no reason given'}`, code: error.code || null };
+    }, (e) => {
+      unmark();
+      this.log.warn(`answering task ${request.taskId} failed: ${e && e.message}`);
+      return { outcome: 'failed', reason: `Roo failed while taking the answer: ${(e && e.message) || e}`, code: null };
+    });
   }
 
   holdAbort(taskId) {
@@ -416,7 +457,7 @@ class RooWatcher extends EventEmitter {
   snapshot() {
     return this.chainIds().reverse().map((id) => this.tasks.get(id)).map((t) => ({
       taskId: t.taskId, parentTaskId: t.parentTaskId, title: t.title, mode: t.mode, state: t.state, detail: t.detail,
-      suggestions: t.suggestions || null,
+      suggestions: t.suggestions || null, ask: t.ask || null, askTs: typeof t.askTs === 'number' ? t.askTs : null,
       stateSince: t.stateSince, lastActivityAt: t.lastActivityAt, costUsd: t.costUsd, source: t.source,
       isSubtask: t.isSubtask === true, alertAfter: t.alertAfter || null, inactive: t.inactive === true,
     }));
