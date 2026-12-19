@@ -28,7 +28,7 @@ Roo Code runs in desktop VS Code on several machines. Today, finding out whether
 - Be reliable: a dead window or machine shows as **Offline**, never as quiet. No inbound ports, no firewall changes, and tenant identity only.
 
 ### Non-goals (v1)
-Answering or approving from the hub (Phase 2, §9). Forking Roo. Phone access.
+Forking Roo. Phone access.
 
 ---
 
@@ -234,8 +234,19 @@ Same machine (devbox-a only): round trip 15–22 ms, state delivery 8–18 ms.
 
 ---
 
-## 9. Phase 2: acting from the hub (not in v1)
-Roo's `sendMessage`, `pressPrimaryButton` and `pressSecondaryButton` act on whatever task is current in the **sidebar**, not on a task ID. Commands would travel from the hub to the uplink to the target window. The beacon would only act if the top of `getCurrentTaskStack()` matches the target and the ask's `stateSince` hasn't changed. Tasks that come only from disk (editor tabs) wouldn't be actionable.
+## 9. Answering and approving from the hub
+- From any hub window (host or viewer), the user can answer a pending follow-up question, or approve or reject a
+  pending command, tool or MCP request, in an answer panel. The panel has an always-visible text box, the suggested
+  answers, and **Approve** and **Reject**. Sidebar and editor-tab tasks work alike: Roo's `answerAsk` takes a task ID.
+- Each task report carries `ask` (the Roo ask type) and `askTs` (the `ts` of the pending ask message), which names the
+  exact ask instance.
+- An `answer` message travels viewer → host → machine uplink → owning window; the `answerResult` (`delivered`,
+  `refused` or `failed`) comes back the same way. Protocol schema is 5.
+- The owning window refuses unless the same ask (`askTs` and type) is still pending, live from Roo's API, and not
+  already answered from another hub window. The requester gives up after 30 s (`ANSWER_DELIVERY_TIMEOUT_MS`); an
+  answer too large for one relay line is not sent.
+- Tasks shown only from saved files, stale or API-silent windows, offline machines and a disconnected hub are not
+  answerable; the panel shows why. Tool and MCP approvals show only a summary of the request.
 
 ## 10. Security and compliance
 - Outbound TLS only, with no inbound ports or firewall changes. Tested on Dev Boxes and a physical corpnet machine.

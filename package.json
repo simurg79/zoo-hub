@@ -71,6 +71,11 @@
         "title": "Zoo Hub: Show task details"
       },
       {
+        "command": "zooHub.answerTask",
+        "title": "Answer from the hub",
+        "icon": "$(reply)"
+      },
+      {
         "command": "zooHub.showLog",
         "title": "Zoo Hub: Show log"
       },
@@ -104,6 +109,11 @@
         {
           "command": "zooHub.forgetMachine",
           "when": "view == zooHub.tasks && viewItem == machine-offline"
+        },
+        {
+          "command": "zooHub.answerTask",
+          "when": "view == zooHub.tasks && viewItem == task-answerable",
+          "group": "inline"
         }
       ],
       "commandPalette": [
@@ -117,6 +127,10 @@
         },
         {
           "command": "zooHub.showTask",
+          "when": "false"
+        },
+        {
+          "command": "zooHub.answerTask",
           "when": "false"
         },
         {
@@ -168,7 +182,7 @@
     }
   },
   "scripts": {
-    "test": "node --test --test-concurrency=1 test/unit.test.js test/stage1.test.js test/stage2.test.js test/stage4.test.js test/stage5.test.js test/stage6.test.js test/question.test.js test/e2e.test.js test/activate.test.js test/build.test.js"
+    "test": "node --test --test-concurrency=1 test/unit.test.js test/stage1.test.js test/stage2.test.js test/stage4.test.js test/stage5.test.js test/stage6.test.js test/question.test.js test/answer.test.js test/e2e.test.js test/activate.test.js test/build.test.js"
   },
   "dependencies": {
     "@microsoft/dev-tunnels-connections": "1.3.82",

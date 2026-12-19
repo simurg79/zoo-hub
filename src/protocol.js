@@ -2,7 +2,9 @@
 const os = require('os');
 const path = require('path');
 
-const SCHEMA = 4;
+const SCHEMA = 5;
+const ANSWER_DELIVERY_TIMEOUT_MS = 30000;
+const MAX_ANSWER_ROUTES = 200;
 const DEFAULT_HUB_PORT = 47116;
 const DEFAULT_TUNNEL_LABEL = 'zoohub-ext';
 const DEVTUNNELS_RESOURCE = '46da2f7e-b5ef-422a-88d4-2a7f9de6a0b2';
@@ -77,11 +79,20 @@ function fitWindow(w) {
   return null;
 }
 
+/** An `answer` message small enough that no relay link closes for size (B7). */
+const answerFits = (message) => byteSize(message) <= MAX_LINE - ENVELOPE_BYTES;
+
+/** Remember which link a request came on; drops the oldest entry past the cap. */
+function addRoute(routes, id, value) {
+  routes.set(id, value);
+  if (routes.size > MAX_ANSWER_ROUTES) routes.delete(routes.keys().next().value);
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function median(arr) { if (!arr.length) return null; const s = [...arr].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; }
 function pushCapped(arr, v, cap) { arr.push(v); if (arr.length > cap) arr.shift(); }
 
 module.exports = {
   SCHEMA, DEFAULT_HUB_PORT, DEFAULT_TUNNEL_LABEL, DEVTUNNELS_RESOURCE, MAX_LINE, LOCAL_MAX_LINE, TOO_LONG, QUESTION_TOO_LONG,
-  localEndpoint, ndjson, fitWindow, sleep, median, pushCapped,
+  ANSWER_DELIVERY_TIMEOUT_MS, ENVELOPE_BYTES, localEndpoint, ndjson, fitWindow, answerFits, addRoute, sleep, median, pushCapped,
 };

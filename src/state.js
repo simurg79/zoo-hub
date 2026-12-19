@@ -28,9 +28,10 @@ function newTask(taskId, now = Date.now()) {
   return {
     taskId, parentTaskId: null, title: null, mode: null, state: State.Running, detail: null,
     stateSince: now, lastActivityAt: now, costUsd: null, source: 'api', lastAsk: null, pendingDetail: null,
-    suggestions: null, pendingSuggestions: null,
+    suggestions: null, pendingSuggestions: null, ask: null, askTs: null, pendingAskTs: null,
   };
 }
+const ASK_STATES = new Set([State.NeedsAnswer, State.NeedsApproval]);
 
 function cleanTitle(s) {
   return typeof s === 'string' && s.trim() ? s.trim().replace(/\s+/g, ' ').slice(0, 120) : null;
@@ -77,12 +78,17 @@ function reportSignature(t) {
   return JSON.stringify(ATTENTION.has(t.state) ? { ...rest, stateSince } : rest);
 }
 
-function setState(task, state, now, detail, suggestions) {
+/** askInfo = { ask, askTs } names the pending ask; published with detail and suggestions as one set (B1). */
+function setState(task, state, now, detail, suggestions, askInfo) {
   let changed = false;
   if (task.state !== state) { task.state = state; task.stateSince = now; changed = true; }
   if (detail !== undefined && task.detail !== detail) { task.detail = detail; changed = true; }
   const next = state !== State.NeedsAnswer ? null : suggestions === undefined ? task.suggestions || null : suggestions || null;
   if (JSON.stringify(task.suggestions || null) !== JSON.stringify(next)) { task.suggestions = next; changed = true; }
+  const asking = ASK_STATES.has(state);
+  const ask = !asking ? null : askInfo ? askInfo.ask || null : task.ask || null;
+  const askTs = !asking ? null : askInfo ? (typeof askInfo.askTs === 'number' ? askInfo.askTs : null) : task.askTs ?? null;
+  if (task.ask !== ask || task.askTs !== askTs) { task.ask = ask; task.askTs = askTs; changed = true; }
   return changed;
 }
 
@@ -100,6 +106,7 @@ function applyEvent(task, ev, now = Date.now()) {
     }
     if (m.type === 'ask' && !NON_BLOCKING_ASKS.has(m.ask)) {
       task.lastAsk = m.ask;
+      task.pendingAskTs = typeof m.ts === 'number' && Number.isFinite(m.ts) ? m.ts : null;
       const d = askDetail(m);
       if (d || m.ask !== 'completion_result') { task.pendingDetail = d; task.pendingSuggestions = askSuggestions(m); } // keep the completion summary
     }
@@ -107,10 +114,11 @@ function applyEvent(task, ev, now = Date.now()) {
   }
   if (name === 'taskInteractive' || name === 'taskIdle' || name === 'taskResumable') {
     const s = classifyAsk(task.lastAsk) || EVENT_FALLBACK[name];
-    return setState(task, s, now, task.pendingDetail === undefined ? null : task.pendingDetail, task.pendingSuggestions || null);
+    return setState(task, s, now, task.pendingDetail === undefined ? null : task.pendingDetail, task.pendingSuggestions || null,
+      { ask: task.lastAsk, askTs: task.pendingAskTs });
   }
   if (RUNNING_EVENTS.has(name)) {
-    task.lastAsk = null; task.pendingDetail = null; task.pendingSuggestions = null;
+    task.lastAsk = null; task.pendingDetail = null; task.pendingSuggestions = null; task.pendingAskTs = null;
     return setState(task, State.Running, now, null);
   }
   if (name === 'taskPaused' || name === 'taskDelegated') return setState(task, State.WaitingSubtask, now);
@@ -232,4 +240,7 @@ function savedStateRaw(messages, history, fileMtimeMs, now, opts) {
   return { ...base, recheckAt: base.state === State.Running ? runningCheck : null };
 }
 
-module.exports = { State, ATTENTION, RUNNING_EVENTS, classifyAsk, newTask, askDetail, askSuggestions, cleanSuggestions, applyEvent, stateFromMessages, savedState, cleanTitle, followupDelayMs, hasSuggestion, reportSignature };
+module.exports = {
+  State, ATTENTION, ASK_STATES, RUNNING_EVENTS, classifyAsk, newTask, askDetail, askSuggestions, cleanSuggestions, applyEvent,
+  stateFromMessages, savedState, cleanTitle, followupDelayMs, hasSuggestion, reportSignature,
+};

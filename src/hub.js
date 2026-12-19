@@ -3,7 +3,8 @@ const net = require('net');
 const path = require('path');
 const { EventEmitter } = require('events');
 const { performance } = require('perf_hooks');
-const { SCHEMA, LOCAL_MAX_LINE, ndjson, sleep } = require('./protocol');
+const crypto = require('crypto');
+const { SCHEMA, LOCAL_MAX_LINE, ANSWER_DELIVERY_TIMEOUT_MS, ndjson, sleep, answerFits, addRoute } = require('./protocol');
 const { HubModel } = require('./model');
 const { planNotifications, machineName } = require('./notify');
 const { TrafficCounter } = require('./traffic');
@@ -42,6 +43,49 @@ class HubRole extends EventEmitter {
     this.viewerState = null; this.viewerSock = null; this.viewerWrite = null; this.stopped = false;
     this.sweepTimer = null; this.retryTimer = null; this.publishTimer = null; this.hostHandle = null;
     this.pending = new Map(); this.sent = new Set(); this.rejected = new Map(); this.incompatible = null;
+    this.answerDeliveryTimeoutMs = o.answerDeliveryTimeoutMs || ANSWER_DELIVERY_TIMEOUT_MS;
+    this.answerRoutes = new Map(); this.myAnswers = new Map();
+  }
+
+  /**
+   * Send an answer from this hub window (B2, B7). request = { machineId, windowId, taskId, ask, askTs, decision, text }.
+   * Resolves to { outcome: 'delivered' | 'refused' | 'failed', reason, code }; never rejects.
+   */
+  submitAnswer(request) {
+    const id = crypto.randomBytes(8).toString('hex');
+    const message = { type: 'answer', id, machineId: request.machineId, windowId: request.windowId, taskId: request.taskId,
+      ask: request.ask, askTs: request.askTs, decision: request.decision, text: typeof request.text === 'string' ? request.text : '' };
+    if (!answerFits(message)) return Promise.resolve({ outcome: 'failed', reason: 'Your response is too long to send.', code: 'TooLong' });
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.myAnswers.delete(id);
+        resolve({ outcome: 'failed', reason: 'no confirmation within 30 seconds; the answer may or may not have reached Roo.', code: 'Timeout' });
+      }, this.answerDeliveryTimeoutMs);
+      this.myAnswers.set(id, (r) => { clearTimeout(timer); this.myAnswers.delete(id); resolve(r); });
+      if (this.role === 'viewer' && this.viewerWrite) this.viewerWrite(message);
+      else if (this.role === 'host') this.routeAnswer(message, null);
+      else this.finishAnswer({ id, outcome: 'failed', reason: 'This hub window is not connected to the hub.' });
+    });
+  }
+
+  /** Resolve this window's own request; a late or unknown result is logged and ignored. */
+  finishAnswer(r) {
+    const done = this.myAnswers.get(r.id);
+    if (!done) { this.log.info(`hub: ignored a late or unknown answer result (${r.outcome})`); return; }
+    const outcome = ['delivered', 'refused', 'failed'].includes(r.outcome) ? r.outcome : 'failed';
+    done({ outcome, reason: typeof r.reason === 'string' ? r.reason : null, code: typeof r.code === 'string' ? r.code : null });
+  }
+
+  /** Host: pass a request to the machine's uplink stream; from = viewer writer, or null for this window. */
+  routeAnswer(m, from) {
+    const reply = (result) => { if (from) from({ ...result, type: 'answerResult' }); else this.finishAnswer(result); };
+    const message = { type: 'answer', id: m.id, machineId: m.machineId, windowId: m.windowId, taskId: m.taskId,
+      ask: m.ask, askTs: m.askTs, decision: m.decision, text: typeof m.text === 'string' ? m.text : '' };
+    if (!answerFits(message)) { reply({ id: m.id, outcome: 'failed', reason: 'Your response is too long to send.', code: 'TooLong' }); return; }
+    const sock = typeof m.machineId === 'string' && this.owners.get(m.machineId);
+    if (!sock || !sock.zooWrite) { reply({ id: m.id, outcome: 'failed', reason: 'That machine is not connected to the hub.', code: null }); return; }
+    addRoute(this.answerRoutes, m.id, { from, machineId: m.machineId, reply });
+    sock.zooWrite(message);
   }
   start() { this.stopped = false; this.tryHost(); }
   later(fn, ms) { clearTimeout(this.retryTimer); this.retryTimer = setTimeout(fn, ms); }
@@ -282,11 +326,19 @@ class HubRole extends EventEmitter {
       }
       if (kind === 'rejected') return;
       if (kind === 'viewer') {
-        if (m.type === 'forget' && typeof m.machineId === 'string') this.forget(m.machineId);
+        if (m.type === 'answer' && typeof m.id === 'string') this.routeAnswer(m, write);
+        else if (m.type === 'forget' && typeof m.machineId === 'string') this.forget(m.machineId);
         else if (m.type === 'takeOver') this.takeOver().catch((e) => this.log.warn(`hub: take over failed: ${e.message}`));
         return;
       }
       if (this.owners.get(machineId) !== sock) return; // superseded stream: ignore
+      if (m.type === 'answerResult') {
+        const route = typeof m.id === 'string' && this.answerRoutes.get(m.id);
+        if (!route || route.machineId !== machineId) { this.log.warn(`hub: dropped an answer result from ${machineId} that was not asked`); return; }
+        this.answerRoutes.delete(m.id);
+        route.reply({ id: m.id, outcome: m.outcome, reason: m.reason, code: m.code });
+        return;
+      }
       let tr = [];
       if (m.type === 'ping') { write({ type: 'pong', id: m.id, hubTime: now }); tr = this.model.heartbeat(machineId, now); }
       else if (m.type === 'machineSync') tr = this.model.sync(machineId, m.windows, m.clockOffsetMs, now, m.windowIds, m.omitted);
@@ -302,8 +354,12 @@ class HubRole extends EventEmitter {
       if (relayed && this.traffic) this.traffic.sent(bytes);
       return bytes;
     };
+    sock.zooWrite = write;
     sock.on('close', () => {
       this.sockets.delete(sock);
+      for (const [id, route] of this.answerRoutes) {
+        if ((kind === 'viewer' && route.from === write) || (kind === 'uplink' && route.machineId === machineId && this.owners.get(machineId) === sock)) this.answerRoutes.delete(id);
+      }
       if (kind === 'viewer') this.viewers.delete(write);
       if (kind === 'uplink' && this.owners.get(machineId) === sock) { this.owners.delete(machineId); this.schedulePublish(); }
     });
@@ -338,6 +394,7 @@ class HubRole extends EventEmitter {
         this.viewerState = assembling; assembling = undefined;
         this.emit('state', this.viewerState);
       } else if (m.type === 'notify' && Array.isArray(m.items)) this.emit('notify', m.items);
+      else if (m.type === 'answerResult' && typeof m.id === 'string') this.finishAnswer(m);
     }, undefined, LOCAL_MAX_LINE);
     sock.once('connect', () => {
       this.viewerWrite = write;
