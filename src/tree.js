@@ -101,7 +101,8 @@ function taskNode(m, w, t, kids, order, seen, now) {
   const childNodes = sub.map((c) => taskNode(m, w, c, kids, order, seen, now));
   const item = new vscode.TreeItem(t.title || `Task ${t.taskId.slice(0, 8)}`, childNodes.length ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
   const inactive = t.inactive && !w.stale;
-  const preview = t.state === 'needs_approval' && t.detail ? ` · ${oneLine(t.detail, 80)}` : '';
+  const question = t.state === 'needs_answer';
+  const preview = (t.state === 'needs_approval' || question) && t.detail ? ` · ${oneLine(t.detail, 80)}` : '';
   item.description = `${STATE_TEXT[t.state] || t.state} · ${fmtAge(now - t.stateSince)}${inactive ? ` · no Roo events for ${fmtAge(now - t.lastActivityAt)}` : ''}${preview}`;
   const ic = STATE_ICON[t.state] || STATE_ICON.unknown;
   item.iconPath = icon(ic.id, m.online && !w.stale ? ic.color : 'disabledForeground');
@@ -110,19 +111,40 @@ function taskNode(m, w, t, kids, order, seen, now) {
   const note = !m.online ? ' (machine offline: last known state)' : w.stale ? ' (window not responding: last known state)' : '';
   tip.appendMarkdown(`**${STATE_TEXT[t.state] || t.state}** for ${fmtAge(now - t.stateSince)}${note}\n\n`);
   if (inactive) tip.appendMarkdown('No Roo events recently; the task may be waiting on a slow model or tool, or Roo may have stopped reporting.\n\n');
-  if (t.detail) tip.appendCodeblock(t.detail, 'text');
+  if (question && t.detail) {
+    // appendText escapes Markdown, so question text cannot break out of the tooltip.
+    tip.appendText(t.detail);
+    if (t.suggestions) {
+      tip.appendMarkdown('\n\n**Suggested answers**\n\n');
+      // A line break would end the list item, so each answer is kept on one line here.
+      t.suggestions.forEach((s, index) => {
+        tip.appendMarkdown(`${index + 1}. `);
+        tip.appendText(`${s.answer.replace(/\s*[\r\n]+\s*/g, ' ')}${s.mode ? ` (switches to mode: ${s.mode})` : ''}`);
+        tip.appendMarkdown('\n');
+      });
+    }
+    tip.appendMarkdown('\n');
+  } else if (t.detail) tip.appendCodeblock(t.detail, 'text');
   const machine = machineName({ label: m.label || m.host || '?', wslDistro: m.wslDistro });
   tip.appendMarkdown(`\n${t.title ? `Task: ${t.title}  \n` : ''}Machine: ${machine}  \nFolder: ${w.workspace || '—'}${t.mode ? `  \nMode: ${t.mode}` : ''}${typeof t.costUsd === 'number' ? `  \nCost so far: $${t.costUsd.toFixed(2)}` : ''}  \nTask id: \`${t.taskId}\``);
   item.tooltip = tip;
-  const detail = { title: t.title || `Task ${t.taskId.slice(0, 8)}`, state: STATE_TEXT[t.state] || t.state, machine, folder: w.workspace, detail: t.detail, taskId: t.taskId };
+  const detail = { title: t.title || `Task ${t.taskId.slice(0, 8)}`, state: STATE_TEXT[t.state] || t.state, taskState: t.state, machine, folder: w.workspace, detail: t.detail, suggestions: t.suggestions || null, taskId: t.taskId };
   item.command = { command: 'zooHub.showTask', title: 'Show task', arguments: [detail] };
   return { kind: 'task', item, children: childNodes };
 }
 
 /** Read-only detail text for zooHub.showTask. */
 function taskDocument(d) {
-  return [`Task: ${d.title}`, `State: ${d.state}`, `Machine: ${d.machine}`, `Folder: ${d.folder || '—'}`, `Task id: ${d.taskId}`, '',
-    d.detail || '(no detail)', ''].join('\n');
+  const question = d.taskState === 'needs_answer';
+  const lines = ['Read-only view: answer in Roo.', '', `Task: ${d.title}`, `State: ${d.state}`, `Machine: ${d.machine}`, `Folder: ${d.folder || '—'}`, `Task id: ${d.taskId}`, ''];
+  if (question) lines.push('Question:');
+  lines.push(d.detail || '(no detail)', '');
+  if (question && Array.isArray(d.suggestions) && d.suggestions.length) {
+    lines.push('Suggested answers (read-only; answer in Roo):');
+    d.suggestions.forEach((s, index) => lines.push(`${index + 1}. ${s.answer}${s.mode ? ` (switches to mode: ${s.mode})` : ''}`));
+    lines.push('');
+  }
+  return lines.join('\n');
 }
 
 const ownerText = (tunnel) => `Hub runs on ${tunnel.owner || 'another computer'}: this computer is not hosting`;

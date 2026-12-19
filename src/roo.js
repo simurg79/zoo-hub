@@ -3,7 +3,7 @@ const vscode = require('vscode');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { State, RUNNING_EVENTS, newTask, applyEvent, savedState, cleanTitle, followupDelayMs, askDetail } = require('./state');
+const { State, RUNNING_EVENTS, newTask, applyEvent, savedState, cleanTitle, followupDelayMs, askDetail, askSuggestions } = require('./state');
 const { readMessages } = require('./history');
 
 const ROO_EXTENSION_ID = 'RooVeterinaryInc.roo-cline';
@@ -152,7 +152,7 @@ class RooWatcher extends EventEmitter {
     const t = this.tasks.get(taskId);
     if (!fresh || !t || this.disposed) return false;
     if (!fresh.parentTaskId) fresh.parentTaskId = t.parentTaskId;
-    const shown = (x) => JSON.stringify([x.state, x.detail, x.title, x.stateSince, x.parentTaskId, x.alertAfter || null, x.source]);
+    const shown = (x) => JSON.stringify([x.state, x.detail, x.suggestions || null, x.title, x.stateSince, x.parentTaskId, x.alertAfter || null, x.source]);
     const changed = shown(fresh) !== shown(t);
     this.tasks.set(taskId, fresh);
     return changed;
@@ -309,7 +309,7 @@ class RooWatcher extends EventEmitter {
     if (!m || m.type !== 'ask' || m.ask !== 'followup') return false;
     const delay = followupDelayMs(this.followupSettings(), m);
     if (delay === null) return false;
-    t.state = State.NeedsAnswer; t.stateSince = now; t.detail = askDetail(m);
+    t.state = State.NeedsAnswer; t.stateSince = now; t.detail = askDetail(m); t.suggestions = askSuggestions(m);
     t.alertAfter = now + delay + ALERT_MARGIN_MS;
     return true;
   }
@@ -389,6 +389,7 @@ class RooWatcher extends EventEmitter {
           // A tail's first reply is mid-conversation; use the saved task title instead.
           t.state = d.state; t.detail = d.detail; t.title = read.tail ? null : d.title; t.stateSince = d.stateSince;
           t.lastAsk = d.lastAsk; t.pendingDetail = d.detail;
+          t.suggestions = d.suggestions; t.pendingSuggestions = d.suggestions;
           if (d.deferredAsk) t.alertAfter = Math.max(now, d.askTs) + delayOf(d.deferredAsk) + ALERT_MARGIN_MS;
         }
       } catch { t.state = State.Unknown; }
@@ -415,6 +416,7 @@ class RooWatcher extends EventEmitter {
   snapshot() {
     return this.chainIds().reverse().map((id) => this.tasks.get(id)).map((t) => ({
       taskId: t.taskId, parentTaskId: t.parentTaskId, title: t.title, mode: t.mode, state: t.state, detail: t.detail,
+      suggestions: t.suggestions || null,
       stateSince: t.stateSince, lastActivityAt: t.lastActivityAt, costUsd: t.costUsd, source: t.source,
       isSubtask: t.isSubtask === true, alertAfter: t.alertAfter || null, inactive: t.inactive === true,
     }));

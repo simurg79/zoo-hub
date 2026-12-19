@@ -163,7 +163,7 @@ class DiskTasks extends EventEmitter {
       taskId: id, parentTaskId: typeof h.parentTaskId === 'string' && h.parentTaskId ? h.parentTaskId : null,
       // A tail's first reply is mid-conversation and moves as the tail slides.
       title: (tail ? null : d.title) || cleanTitle(h.task), mode: typeof h.mode === 'string' ? h.mode : null,
-      state: d.state, detail: d.detail, stateSince: d.stateSince, lastActivityAt: mtimeMs,
+      state: d.state, detail: d.detail, suggestions: d.suggestions || null, stateSince: d.stateSince, lastActivityAt: mtimeMs,
       costUsd: typeof h.totalCost === 'number' ? h.totalCost : null, source: 'disk', alertAfter,
     };
     const before = prev ? reportSignature(prev.t) : null;

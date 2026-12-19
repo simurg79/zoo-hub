@@ -28,6 +28,7 @@ function newTask(taskId, now = Date.now()) {
   return {
     taskId, parentTaskId: null, title: null, mode: null, state: State.Running, detail: null,
     stateSince: now, lastActivityAt: now, costUsd: null, source: 'api', lastAsk: null, pendingDetail: null,
+    suggestions: null, pendingSuggestions: null,
   };
 }
 
@@ -49,9 +50,25 @@ function askDetail(m) {
       }
     } catch { /* plain text */ }
   }
-  // Commands are sent whole; the message fitter replaces one that cannot fit.
+  // Commands and follow-up questions are sent whole; the message fitter replaces one that cannot fit.
   const trimmed = String(text).trim();
-  return (m.ask === 'command' ? trimmed : trimmed.slice(0, 300)) || null;
+  return (m.ask === 'command' || m.ask === 'followup' ? trimmed : trimmed.slice(0, 300)) || null;
+}
+
+function cleanSuggestions(list) {
+  if (!Array.isArray(list)) return null;
+  const kept = list.filter((s) => s && typeof s === 'object' && typeof s.answer === 'string')
+    .map((s) => ({ answer: s.answer, mode: typeof s.mode === 'string' && s.mode ? s.mode : null }));
+  return kept.length ? kept : null;
+}
+
+/** A follow-up's suggested answers; null without a string question, since malformed data has none (FR8). */
+function askSuggestions(m) {
+  if (!m || m.ask !== 'followup' || typeof m.text !== 'string') return null;
+  try {
+    const j = JSON.parse(m.text);
+    return j && typeof j === 'object' && typeof j.question === 'string' ? cleanSuggestions(j.suggest) : null;
+  } catch { return null; }
 }
 
 /** What a saved task report changes on: not activity time or cost, and stateSince only while it identifies an ask. */
@@ -60,10 +77,12 @@ function reportSignature(t) {
   return JSON.stringify(ATTENTION.has(t.state) ? { ...rest, stateSince } : rest);
 }
 
-function setState(task, state, now, detail) {
+function setState(task, state, now, detail, suggestions) {
   let changed = false;
   if (task.state !== state) { task.state = state; task.stateSince = now; changed = true; }
   if (detail !== undefined && task.detail !== detail) { task.detail = detail; changed = true; }
+  const next = state !== State.NeedsAnswer ? null : suggestions === undefined ? task.suggestions || null : suggestions || null;
+  if (JSON.stringify(task.suggestions || null) !== JSON.stringify(next)) { task.suggestions = next; changed = true; }
   return changed;
 }
 
@@ -82,16 +101,16 @@ function applyEvent(task, ev, now = Date.now()) {
     if (m.type === 'ask' && !NON_BLOCKING_ASKS.has(m.ask)) {
       task.lastAsk = m.ask;
       const d = askDetail(m);
-      if (d || m.ask !== 'completion_result') task.pendingDetail = d; // keep the completion summary
+      if (d || m.ask !== 'completion_result') { task.pendingDetail = d; task.pendingSuggestions = askSuggestions(m); } // keep the completion summary
     }
     return false;
   }
   if (name === 'taskInteractive' || name === 'taskIdle' || name === 'taskResumable') {
     const s = classifyAsk(task.lastAsk) || EVENT_FALLBACK[name];
-    return setState(task, s, now, task.pendingDetail === undefined ? null : task.pendingDetail);
+    return setState(task, s, now, task.pendingDetail === undefined ? null : task.pendingDetail, task.pendingSuggestions || null);
   }
   if (RUNNING_EVENTS.has(name)) {
-    task.lastAsk = null; task.pendingDetail = null;
+    task.lastAsk = null; task.pendingDetail = null; task.pendingSuggestions = null;
     return setState(task, State.Running, now, null);
   }
   if (name === 'taskPaused' || name === 'taskDelegated') return setState(task, State.WaitingSubtask, now);
@@ -130,16 +149,18 @@ function stateFromMessages(messages, fileMtimeMs, now = Date.now(), runningWindo
   const last = lastIdx >= 0 ? msgs[lastIdx] : null;
   const since = last && typeof last.ts === 'number' ? last.ts : fileMtimeMs;
   const base = { title, stateSince: since, lastAsk: null };
-  if (!last) return { ...base, state: State.Unknown, detail: null };
+  const none = { ...base, suggestions: null };
+  if (!last) return { ...none, state: State.Unknown, detail: null };
   if (last.type === 'ask') {
     let detail = askDetail(last);
     if (!detail && last.ask === 'completion_result') {
       for (let i = lastIdx - 1; i >= 0; i--) { const m = msgs[i]; if (m && m.type === 'say' && m.say === 'completion_result' && typeof m.text === 'string') { detail = m.text.trim().slice(0, 300) || null; break; } }
     }
-    return { ...base, state: classifyAsk(last.ask) || State.Unknown, detail, lastAsk: last.ask };
+    const state = classifyAsk(last.ask) || State.Unknown;
+    return { ...base, state, detail, lastAsk: last.ask, suggestions: state === State.NeedsAnswer ? askSuggestions(last) : null };
   }
-  if (last.type === 'say' && last.say === 'completion_result') return { ...base, state: State.Done, detail: typeof last.text === 'string' ? last.text.trim().slice(0, 300) : null };
-  return { ...base, state: now - fileMtimeMs <= runningWindowMs ? State.Running : State.Unknown, detail: null };
+  if (last.type === 'say' && last.say === 'completion_result') return { ...none, state: State.Done, detail: typeof last.text === 'string' ? last.text.trim().slice(0, 300) : null };
+  return { ...none, state: now - fileMtimeMs <= runningWindowMs ? State.Running : State.Unknown, detail: null };
 }
 
 const INTERACTIVE_ASKS = new Set(['followup', 'command', 'tool', 'use_mcp_server']);
@@ -175,6 +196,10 @@ function completionSummary(msgs) {
  * recheckAt: when the result can change with time alone (ask grace period, running window).
  */
 function savedState(messages, history, fileMtimeMs, now = Date.now(), opts = {}) {
+  const result = savedStateRaw(messages, history, fileMtimeMs, now, opts);
+  return { ...result, suggestions: result.state === State.NeedsAnswer ? result.suggestions || null : null };
+}
+function savedStateRaw(messages, history, fileMtimeMs, now, opts) {
   const runningWindowMs = opts.runningWindowMs || 10 * 60000;
   const askGraceMs = opts.askGraceMs === undefined ? 30000 : opts.askGraceMs;
   // Writes at or before a closed window's cutoff (its shutdown save included) are not activity.
@@ -207,4 +232,4 @@ function savedState(messages, history, fileMtimeMs, now = Date.now(), opts = {})
   return { ...base, recheckAt: base.state === State.Running ? runningCheck : null };
 }
 
-module.exports = { State, ATTENTION, RUNNING_EVENTS, classifyAsk, newTask, askDetail, applyEvent, stateFromMessages, savedState, cleanTitle, followupDelayMs, hasSuggestion, reportSignature };
+module.exports = { State, ATTENTION, RUNNING_EVENTS, classifyAsk, newTask, askDetail, askSuggestions, cleanSuggestions, applyEvent, stateFromMessages, savedState, cleanTitle, followupDelayMs, hasSuggestion, reportSignature };

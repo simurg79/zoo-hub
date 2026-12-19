@@ -55,9 +55,10 @@ The hub runs only in a Windows window.
 
 ## Use
 
-- On the hub computer, open the **Zoo Hub** icon in the activity bar. Hover over a task to see its question, the
-  full command waiting for approval, or its completion summary; click it to open the details. A command too long to
-  send shows "(command too long to send)".
+- On the hub computer, open the **Zoo Hub** icon in the activity bar. Hover over a task to see its full question and
+  suggested answers, the full command waiting for approval, or its completion summary; click it to open the details.
+  A command too long to send shows "(command too long to send)"; a question too long to send shows "(question too
+  long to send)".
 - To move the hub, run *Zoo Hub: Show all machines on this computer (enable hub)* on the new computer, then
   *Zoo Hub: Take over the hub* there and confirm; the old computer stops hosting and shows the new one's name. Or
   stop the old hub first (disable it or switch that computer off); the new one then hosts at once. A hub computer
