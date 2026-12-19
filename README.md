@@ -69,6 +69,13 @@ The hub runs only in a Windows window.
   *Zoo Hub: Take over the hub* there and confirm; the old computer stops hosting and shows the new one's name. Or
   stop the old hub first (disable it or switch that computer off); the new one then hosts at once. A hub computer
   that comes back while another hosts steps down instead of taking the hub back.
+- *Take over the hub* works whenever this computer is not hosting, including after an error or a hub conflict; it
+  removes leftover relay connections before hosting.
+- If the hub computer crashes or powers off without closing VS Code, its leftover relay connection can block hosting.
+  When it comes back, it remembers it was the hub, removes that connection and hosts again automatically. A clean
+  close or reload tries to release the connection (up to 3 seconds).
+- If two computers push each other off the relay twice within 5 minutes, automatic recovery stops and the status bar
+  shows **hub conflict**. Disable or stop the extra hub, then run *Take over the hub* on the one that should host.
 - Every supported window shows a machine status item: **Zoo Hub** (connected), **waiting**, **sign in** or
   **incompatible**.
   Its tooltip gives the cause; click it to sign in or to see the connection status. A machine that needs to sign in

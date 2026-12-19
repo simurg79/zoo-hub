@@ -478,3 +478,117 @@ test('activate(): zooHub.takeOverHub enforces guards, modal confirmation, and er
     process.env.ZOOHUB_NO_TUNNEL = '1';
   }
 });
+
+test('activate(): disableHub deletes owner marker, takeOverHub prompt without owner, and deactivate() awaits release', {
+  skip: !isWindows && 'the hub runs only in Windows windows',
+}, async () => {
+  const tunnel = require('../src/tunnel');
+  const { tmp: tempDir, ctx } = setup();
+  delete process.env.ZOOHUB_NO_TUNNEL;
+  const origGetHeader = tunnel.TokenSource.prototype.getHeader;
+  const origWarn = vscode.window.showWarningMessage;
+  tunnel.TokenSource.prototype.getHeader = async () => 'Bearer test';
+
+  const relay = { tunnels: [], host: null, connectError: null, created: 0, disposeDelayMs: 0, disposeCompleted: false };
+  class Mgmt {
+    async listTunnels() { return relay.tunnels.map((item) => ({ ...item })); }
+    async getTunnel(ref) { return relay.tunnels.find((item) => item.tunnelId === ref.tunnelId) || null; }
+    async deleteTunnelEndpoints() { return true; }
+    async createTunnel(item) { relay.tunnels.push({ ...item, tunnelId: `t${++relay.created}`, clusterId: 'c', created: new Date() }); }
+    async createTunnelPort(item, portDef) { relay.tunnels.find((entry) => entry.tunnelId === item.tunnelId).ports.push(portDef); }
+  }
+  class FakeHost {
+    connectionStatusChanged() {}
+    async connect(item) {
+      relay.disposeCompleted = false;
+      relay.host = { tunnelId: item.tunnelId, port: vscode.__state.config['zooHub.hubPort'] };
+    }
+    dispose() {
+      const finish = () => { relay.host = null; relay.disposeCompleted = true; };
+      if (relay.disposeDelayMs > 0) return new Promise((resolve) => setTimeout(() => { finish(); resolve(); }, relay.disposeDelayMs));
+      finish();
+    }
+  }
+  class FakeClient {
+    connectionStatusChanged() {}
+    async connect(item) {
+      if (relay.connectError) throw new Error(relay.connectError);
+      if (!relay.host || relay.host.tunnelId !== item.tunnelId) throw new Error('No hosts are currently accepting connections for the tunnel.');
+    }
+    async waitForForwardedPort() {}
+    dispose() {}
+  }
+  tunnel.setSdkForTests({
+    mgmt: { TunnelManagementHttpClient: Mgmt, ManagementApiVersions: { Version20230927preview: 'v' } },
+    contracts: { TunnelAccessScopes: { Host: 'host', Connect: 'connect' } },
+    conns: { TunnelRelayTunnelHost: FakeHost, TunnelRelayTunnelClient: FakeClient },
+  });
+
+  const ext = require('../src/extension');
+  const ownerMarkerFile = path.join(process.env.LOCALAPPDATA, 'ZooHub', 'hub-owner');
+  const flagFile = path.join(process.env.LOCALAPPDATA, 'ZooHub', 'hub.enabled');
+  const statusTextNow = async () => {
+    vscode.__state.messages.length = 0;
+    await vscode.commands.executeCommand('zooHub.status');
+    return vscode.__state.messages.map(([, text]) => text).join('\n');
+  };
+  const waitStatus = async (pattern, label) => {
+    const deadline = Date.now() + 3000;
+    let last = '';
+    while (Date.now() <= deadline) {
+      last = await statusTextNow();
+      if (pattern.test(last)) return last;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error(`timed out waiting for ${label}; last status: ${last}`);
+  };
+  try {
+    await ext.activate(ctx());
+    await vscode.commands.executeCommand('zooHub.enableHub');
+    await waitStatus(/tunnel hosting/, 'hub hosting');
+    assert.equal(fs.existsSync(ownerMarkerFile), true, 'hosting created the owner marker');
+
+    relay.disposeDelayMs = 150;
+    let deactivateResolved = false;
+    const deactivatePromise = ext.deactivate();
+    assert.ok(deactivatePromise && typeof deactivatePromise.then === 'function', 'deactivate() returns a promise');
+    const tracked = deactivatePromise.then(() => { deactivateResolved = true; });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(deactivateResolved, false, 'deactivate() waits for async endpoint release');
+    assert.equal(relay.disposeCompleted, false);
+    await tracked;
+    assert.equal(relay.disposeCompleted, true, 'endpoint release completed before deactivate() resolved');
+    assert.equal(relay.host, null);
+    assert.equal(fs.existsSync(ownerMarkerFile), true, 'deactivate() keeps owner marker for reload recovery');
+
+    relay.disposeDelayMs = 0;
+    relay.connectError = 'relay unreachable';
+    await ext.activate(ctx());
+    await waitStatus(/tunnel error/, 'hub in error state without known owner');
+    const modals = [];
+    vscode.window.showWarningMessage = (text, options, ...buttons) => { modals.push({ text, options, buttons }); return Promise.resolve(undefined); };
+    await vscode.commands.executeCommand('zooHub.takeOverHub');
+    assert.equal(modals.length, 1);
+    assert.equal(
+      modals[0].text,
+      'Take over the hub? Any other hub will stop hosting, and leftover relay connections are removed.',
+    );
+    assert.deepEqual(modals[0].options, { modal: true });
+    assert.deepEqual(modals[0].buttons, ['Take over']);
+
+    relay.connectError = null;
+    await waitStatus(/tunnel hosting/, 'hub hosting again before disableHub');
+    assert.equal(fs.existsSync(flagFile), true);
+    assert.equal(fs.existsSync(ownerMarkerFile), true);
+    await vscode.commands.executeCommand('zooHub.disableHub');
+    assert.equal(fs.existsSync(flagFile), false, 'disableHub deleted hub.enabled');
+    assert.equal(fs.existsSync(ownerMarkerFile), false, 'disableHub deleted hub-owner marker');
+  } finally {
+    await ext.deactivate();
+    tunnel.setSdkForTests(null);
+    tunnel.TokenSource.prototype.getHeader = origGetHeader;
+    vscode.window.showWarningMessage = origWarn;
+    process.env.ZOOHUB_NO_TUNNEL = '1';
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});

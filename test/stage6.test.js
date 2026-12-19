@@ -2,7 +2,7 @@
 const { until, sleep, quiet } = require('../testlib/hook');
 const test = require('node:test');
 const assert = require('node:assert');
-const net = require('net'); const os = require('os'); const path = require('path');
+const net = require('net'); const os = require('os'); const path = require('path'); const fs = require('fs');
 const { randomUUID } = require('crypto');
 const tunnel = require('../src/tunnel');
 const { HubRole } = require('../src/hub');
@@ -16,11 +16,31 @@ const NO_HOST = 'No hosts are currently accepting connections for the tunnel.';
 
 /** In-memory Dev Tunnels relay. A token header `port:<n>` tells the fake host which local hub port it forwards. */
 function fakeRelay() {
-  const relay = { tunnels: [], host: null, hostOptions: [], clientConnects: 0, lookupError: null, connectError: null, hangConnect: false, created: 0 };
+  const relay = {
+    tunnels: [], host: null, hostOptions: [], clientConnects: 0, lookupError: null, connectError: null, hangConnect: false, created: 0,
+    staleEndpoint: false, extraEndpoints: [], deleted: 0, deletedIds: [], deleteError: null, disposeDelayMs: 0,
+  };
   class ManagementClient {
     constructor(agent, version, getToken) { this.getToken = getToken; }
     async listTunnels() { await this.getToken(); if (relay.lookupError) throw new Error(relay.lookupError); return relay.tunnels.map((t) => ({ ...t })); }
-    async getTunnel(ref) { return relay.tunnels.find((t) => t.tunnelId === ref.tunnelId) || null; }
+    async getTunnel(ref) {
+      const t = relay.tunnels.find((x) => x.tunnelId === ref.tunnelId);
+      if (!t) return null;
+      const endpoints = [
+        ...(relay.staleEndpoint ? [{ id: 'stale' }] : []),
+        ...relay.extraEndpoints.map((endpointId) => ({ id: endpointId })),
+        ...(relay.host ? [{ id: 'live' }] : []),
+      ];
+      return { ...t, endpoints };
+    }
+    async deleteTunnelEndpoints(t, id) {
+      if (relay.deleteError) throw new Error(relay.deleteError);
+      relay.deleted++;
+      relay.deletedIds.push(id);
+      if (id === 'stale') relay.staleEndpoint = false;
+      relay.extraEndpoints = relay.extraEndpoints.filter((endpointId) => endpointId !== id);
+      return true;
+    }
     async createTunnel(t) { relay.tunnels.push({ ...t, tunnelId: `t${++relay.created}`, clusterId: 'c', created: new Date(Date.now() + relay.created) }); }
     async createTunnelPort(t, p) { relay.tunnels.find((x) => x.tunnelId === t.tunnelId).ports.push(p); }
   }
@@ -32,16 +52,23 @@ function fakeRelay() {
       relay.hostOptions.push(options);
       if (relay.host) relay.host.drop(); // one host per tunnel: the new host displaces the old one
       const self = this;
-      relay.host = { tunnelId: t.tunnelId, port: Number(/port:(\d+)/.exec(header)[1]), self, drop() { if (relay.host && relay.host.self === self) relay.host = null; self.emit('disconnected'); } };
+      relay.host = {
+        tunnelId: t.tunnelId, port: Number(/port:(\d+)/.exec(header)[1]), self,
+        drop(reason) { if (relay.host && relay.host.self === self) relay.host = null; self.disconnectReason = reason; self.emit('disconnected'); },
+      };
     }
     emit(status) { for (const listener of this.listeners) listener({ status }); }
-    dispose() { if (relay.host && relay.host.self === this) relay.host = null; }
+    dispose() {
+      const clearHost = () => { if (relay.host && relay.host.self === this) relay.host = null; };
+      if (relay.disposeDelayMs > 0) return sleep(relay.disposeDelayMs).then(clearHost);
+      clearHost();
+    }
   }
   class RelayClient {
     connectionStatusChanged() {}
     async connect(t) {
       relay.clientConnects++;
-      if (relay.hangConnect) await new Promise(() => {});
+      if (relay.hangConnect || (relay.staleEndpoint && !relay.host)) await new Promise(() => {});
       if (relay.connectError) throw new Error(relay.connectError);
       if (!relay.host || relay.host.tunnelId !== t.tunnelId) throw new Error(NO_HOST);
       this.target = relay.host.port;
@@ -65,7 +92,14 @@ function fakeRelay() {
 }
 
 const tokens = (hubPort, delayMs = 0) => ({ lastError: null, lastSource: 'test', getHeader: async () => { if (delayMs) await sleep(delayMs); return `Bearer port:${hubPort}`; } });
-const hub = (o) => new HubRole({ log: quiet, useTunnel: true, version: 't', tunnelLabel: 'zh-test', answerTimeoutMs: 300, hostBackoffMs: 100, ...o });
+const ownerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zoohub-owner-'));
+let ownerCount = 0;
+const ownerPath = () => path.join(ownerDir, `hub-owner-${++ownerCount}`);
+const trafficPath = () => path.join(ownerDir, `traffic-${++ownerCount}.json`);
+const hub = (o) => new HubRole({
+  log: quiet, useTunnel: true, version: 't', tunnelLabel: 'zh-test', answerTimeoutMs: 300, hostBackoffMs: 100,
+  ownerFile: ownerPath(), trafficFile: trafficPath(), ...o,
+});
 const relayUplink = (hubPort, machineId) => new HubLink({
   log: quiet, identity: { machineId, machineLabel: machineId, host: machineId }, getWindows: () => [], port: hubPort, useTunnel: true,
   tokenSource: tokens(hubPort), tunnelLabel: 'zh-test', heartbeatMs: 5000, version: 't', firstBackoffMs: 50, maxBackoffMs: 200,
@@ -80,6 +114,7 @@ const hostOn = (relay, tunnelId, hostPort) => { relay.host = { tunnelId, port: h
 const seedTunnel = (relay, extra = {}) => { const t = { tunnelId: `seed${relay.tunnels.length}`, clusterId: 'c', labels: ['zh-test'], ports: [], created: new Date(), ...extra }; relay.tunnels.push(t); return t; };
 
 test.afterEach(() => tunnel.setSdkForTests(null));
+test.after(() => fs.rmSync(ownerDir, { recursive: true, force: true }));
 
 test('tunnel pick: oldest created, then lowest id; a tunnel without created sorts last', () => {
   const all = [
@@ -333,7 +368,7 @@ test('back-off: 1, 2, 4 ... to the cap; reset on welcome and on retry; incompati
   } finally { link.stop(); }
 
   const hubPort = port();
-  const real = new HubRole({ log: quiet, port: hubPort, useTunnel: false, version: 't' });
+  const real = new HubRole({ log: quiet, port: hubPort, useTunnel: false, version: 't', ownerFile: ownerPath(), trafficFile: trafficPath() });
   real.start();
   await until(() => real.role === 'host', 3000, 'host');
   const welcomed = new HubLink({ log: quiet, identity: { machineId: 'w', machineLabel: 'w' }, getWindows: () => [], port: hubPort, useTunnel: false, firstBackoffMs: 10, heartbeatMs: 5000 });
@@ -442,4 +477,297 @@ test('member windows mirror the uplink link state and send retry on sign-in', as
     member.retry();
     await until(() => resets === 1, 2000, 'retry reached the uplink');
   } finally { member.stop(); leader.stop(); rejecting.close(); }
+});
+
+test('hub recovery: hosting writes the owner marker; an owner reclaims a stale endpoint, a non-owner does not', async () => {
+  const relay = fakeRelay();
+  seedTunnel(relay, { tunnelId: 'only' });
+  relay.staleEndpoint = true;
+  const strangerPort = port();
+  const stranger = hub({ port: strangerPort, tokenSource: tokens(strangerPort), connectTimeoutMs: 150 });
+  stranger.start();
+  try {
+    await until(() => stranger.tunnel.state === 'error', 3000, 'non-owner sees an error');
+    await sleep(500);
+    assert.equal(relay.host, null, 'non-owner never hosts');
+    assert.equal(relay.deleted, 0, 'non-owner never removes endpoints');
+    assert.equal(fs.existsSync(stranger.ownerFile), false);
+  } finally { await stranger.stop(); }
+
+  const ownerPort = port();
+  const owner = hub({ port: ownerPort, tokenSource: tokens(ownerPort), connectTimeoutMs: 150 });
+  fs.writeFileSync(owner.ownerFile, '');
+  owner.start();
+  try {
+    await until(() => owner.tunnel.state === 'hosting', 3000, 'owner reclaimed');
+    assert.equal(relay.staleEndpoint, false, 'stale endpoint removed');
+    assert.ok(fs.existsSync(owner.ownerFile), 'marker kept while hosting');
+  } finally { await owner.stop(); }
+  assert.ok(fs.existsSync(owner.ownerFile), 'stop keeps the marker so a reload can reclaim');
+  assert.equal(relay.host, null, 'stop released the endpoint');
+});
+
+test('hub recovery: an owner that finds another hub answering steps down and deletes its marker', async () => {
+  const relay = fakeRelay();
+  seedTunnel(relay, { tunnelId: 'only' });
+  const other = await fakePeer({ type: 'hubInfo', owner: 'Hub-A' });
+  hostOn(relay, 'only', other.port);
+  const p = port();
+  const b = hub({ port: p, tokenSource: tokens(p) });
+  fs.writeFileSync(b.ownerFile, '');
+  b.start();
+  try {
+    await until(() => b.tunnel.state === 'owned-elsewhere', 3000, 'stepped down');
+    assert.equal(fs.existsSync(b.ownerFile), false);
+    assert.equal(relay.deleted, 0, 'the active hub endpoint is left alone');
+  } finally { await b.stop(); other.close(); }
+});
+
+test('hub recovery: an unreadable marker path counts as non-owner and does not crash', async () => {
+  const relay = fakeRelay();
+  seedTunnel(relay, { tunnelId: 'only' });
+  relay.staleEndpoint = true;
+  const p = port();
+  const warnings = [];
+  // A path under a regular file can be neither read nor written.
+  const blocker = ownerPath(); fs.writeFileSync(blocker, '');
+  const b = hub({ port: p, tokenSource: tokens(p), connectTimeoutMs: 150, ownerFile: path.join(blocker, 'hub-owner'), log: { ...quiet, warn: (m) => warnings.push(m) } });
+  b.start();
+  try {
+    await until(() => b.tunnel.state === 'error', 3000, 'non-owner path');
+    assert.equal(relay.deleted, 0);
+    relay.staleEndpoint = false;
+    await until(() => b.tunnel.state === 'hosting', 3000, 'hosts once unblocked');
+    assert.ok(warnings.some((m) => /cannot write/.test(m)), 'marker write failure is logged');
+  } finally { await b.stop(); }
+});
+
+test('hub recovery: two displacements by another host within 5 minutes stop recovery; other drops never count', async () => {
+  const relay = fakeRelay();
+  const hubPort = port();
+  const a = hub({ port: hubPort, tokenSource: tokens(hubPort), machineLabel: 'Hub-A' });
+  fs.writeFileSync(a.ownerFile, '');
+  a.start();
+  const local = relayUplink(hubPort, 'machine-a');
+  try {
+    await until(() => a.tunnel.state === 'hosting', 3000, 'hosting');
+    local.start();
+    await until(() => local.state === 'connected' && a.owners.has('machine-a'), 3000, 'local uplink attached');
+    for (let iter = 0; iter < 3; iter++) {
+      relay.host.drop();
+      await until(() => a.tunnel.state === 'hosting', 3000, `re-hosted after plain drop ${iter}`);
+    }
+    assert.equal(a.conflictTimes.length, 0, 'plain relay drops never count');
+    relay.host.drop(tunnel.TOO_MANY_CONNECTIONS);
+    await until(() => a.tunnel.state === 'hosting', 3000, 're-hosted after the first displacement');
+    assert.equal(a.conflictTimes.length, 1);
+    relay.host.drop(tunnel.TOO_MANY_CONNECTIONS);
+    await until(() => a.tunnel.state === 'conflict', 3000, 'conflict after the second displacement');
+    assert.match(a.tunnel.error, /another hub is competing for the relay/);
+    assert.equal(fs.existsSync(a.ownerFile), false, 'marker deleted so a reload cannot race');
+    assert.equal(a.owners.size, 0, 'conflict detaches local uplinks like owned-elsewhere');
+    assert.equal(a.model.machines.size, 0, 'conflict clears the model');
+    const rejected = await new Promise((resolve) => {
+      const sock = net.connect({ port: hubPort, host: '127.0.0.1' });
+      sock.on('error', () => {});
+      const write = ndjson(sock, (m) => { resolve(m); sock.destroy(); });
+      sock.once('connect', () => write({ type: 'hello', role: 'uplink', schema: SCHEMA, machineId: 'late' }));
+    });
+    assert.equal(rejected.reason, 'notOwner', 'new uplinks are rejected in conflict');
+    local.stop();
+    const connects = relay.hostOptions.length;
+    await sleep(500);
+    assert.equal(relay.hostOptions.length, connects, 'no further automatic attempts');
+
+    const roots = buildTree(a.snapshot(), {});
+    assert.equal(roots.length, 1);
+    assert.match(roots[0].item.label, /Automatic hub recovery stopped/);
+    assert.equal(roots[0].item.command.command, 'zooHub.takeOverHub');
+    assert.match(statusText(a.snapshot()).text, /hub conflict/);
+
+    assert.equal(await a.takeOver(), 'hosting');
+    await until(() => a.tunnel.state === 'hosting', 3000, 'takeover clears the conflict');
+    assert.equal(a.conflictTimes.length, 0);
+    assert.ok(fs.existsSync(a.ownerFile), 'takeover recreates the marker');
+  } finally { local.stop(); await a.stop(); }
+});
+
+test('hub recovery: a takeover during a hung probe keeps the new loop in charge of later relay drops', async () => {
+  const relay = fakeRelay();
+  seedTunnel(relay, { tunnelId: 'only' });
+  relay.hangConnect = true;
+  const hubPort = port();
+  const b = hub({ port: hubPort, tokenSource: tokens(hubPort), connectTimeoutMs: 600 });
+  b.start();
+  try {
+    await until(() => b.tunnel.state === 'connecting' && relay.clientConnects === 1, 3000, 'probe hung');
+    relay.hangConnect = false;
+    assert.equal(await b.takeOver(), 'hosting');
+    await until(() => b.tunnel.state === 'hosting', 3000, 'hosting after takeover');
+    await sleep(900); // the old probe times out after the new loop hosts
+    assert.equal(b.tunnel.state, 'hosting');
+    assert.equal(typeof b.endHosting, 'function', 'the replaced loop left the new resolver alone');
+    const hosts = relay.hostOptions.length;
+    relay.host.drop();
+    assert.equal(b.tunnel.state, 'connecting', 'a relay drop leaves hosting');
+    await until(() => b.tunnel.state === 'hosting' && relay.hostOptions.length === hosts + 1, 3000, 'normal loop re-hosts');
+  } finally { await b.stop(); }
+});
+
+test('hub recovery: a marker read error other than not-found is logged and counts as non-owner', () => {
+  const warnings = [];
+  const role = hub({ port: port(), log: { ...quiet, warn: (m) => warnings.push(m) } });
+  const realStat = fs.statSync;
+  fs.statSync = () => { const e = new Error('access denied'); e.code = 'EACCES'; throw e; };
+  try { assert.equal(role.isOwner(), false); } finally { fs.statSync = realStat; }
+  assert.ok(warnings.some((m) => /cannot read .*access denied/.test(m)));
+  assert.equal(role.isOwner(), false, 'a missing marker is not an owner');
+  assert.equal(warnings.length, 1, 'a missing marker is not logged');
+});
+
+test('hub recovery: releaseHost gives up on a hung dispose after the bound', async () => {
+  const role = hub({ port: port() });
+  role.hostHandle = { dispose: () => new Promise(() => {}) };
+  const started = Date.now();
+  await role.releaseHost();
+  const waited = Date.now() - started;
+  assert.ok(waited >= 2900 && waited < 4500, `waited ${waited} ms`);
+  assert.equal(role.hostHandle, null);
+});
+
+test('hub recovery: recordConflict counts only attempts inside the 5-minute window', () => {
+  const role = hub({ port: port() });
+  assert.equal(role.recordConflict(0), false);
+  assert.equal(role.recordConflict(5 * 60000), false, 'the first attempt has aged out');
+  assert.equal(role.recordConflict(5 * 60000 + 1000), true);
+});
+
+test('hub recovery: takeover from an error state removes a stale endpoint and hosts; outage keeps the probe loop', async () => {
+  const relay = fakeRelay();
+  seedTunnel(relay, { tunnelId: 'only' });
+  relay.staleEndpoint = true;
+  const p = port();
+  const b = hub({ port: p, tokenSource: tokens(p), connectTimeoutMs: 150 });
+  b.start();
+  try {
+    await until(() => b.tunnel.state === 'error', 3000, 'blocked by the stale endpoint');
+    relay.deleteError = 'management API unreachable';
+    await assert.rejects(() => b.takeOver(), /management API unreachable/);
+    assert.notEqual(b.tunnel.state, 'hosting');
+    assert.equal(relay.staleEndpoint, true);
+    relay.deleteError = null;
+    assert.equal(await b.takeOver(), 'hosting');
+    await until(() => b.tunnel.state === 'hosting', 3000, 'hosting after takeover');
+    assert.equal(relay.staleEndpoint, false);
+    assert.ok(fs.existsSync(b.ownerFile));
+  } finally { await b.stop(); }
+});
+
+test('hub recovery: stop() waits for the endpoint release; stepping down for a takeover deletes the marker', async () => {
+  const relay = fakeRelay();
+  const portA = port(); const portB = port();
+  const a = hub({ port: portA, tokenSource: tokens(portA), machineLabel: 'Hub-A' });
+  a.start();
+  await until(() => a.tunnel.state === 'hosting', 3000, 'A hosting');
+  assert.ok(fs.existsSync(a.ownerFile));
+  const b = hub({ port: portB, tokenSource: tokens(portB), machineLabel: 'Hub-B' });
+  b.start();
+  try {
+    await until(() => b.tunnel.state === 'owned-elsewhere', 3000, 'B refused');
+    assert.equal(await b.takeOver(), 'hosting');
+    await until(() => a.tunnel.state === 'owned-elsewhere' && b.tunnel.state === 'hosting', 3000, 'moved');
+    assert.equal(fs.existsSync(a.ownerFile), false, 'demoted hub cleared its marker');
+    assert.ok(fs.existsSync(b.ownerFile));
+    assert.equal(b.conflictTimes.length, 0, 'a takeover is not a conflict');
+  } finally { await a.stop(); await b.stop(); }
+  assert.equal(relay.host, null, 'stop released the endpoint');
+});
+
+test('tunnel.clearEndpoints: returns 0 when missing, deletes all endpoints, and propagates errors', async () => {
+  const relay = fakeRelay();
+  const tokenSource = tokens(1);
+  assert.equal(await tunnel.clearEndpoints({ tokenSource, label: 'zh-test', version: 't', log: quiet }), 0);
+
+  seedTunnel(relay, { tunnelId: 'only' });
+  relay.staleEndpoint = true;
+  relay.extraEndpoints = ['stale-2'];
+  const removedCount = await tunnel.clearEndpoints({ tokenSource, label: 'zh-test', version: 't', log: quiet });
+  assert.equal(removedCount, 2);
+  assert.deepEqual(relay.deletedIds, ['stale', 'stale-2']);
+  assert.equal(relay.staleEndpoint, false);
+  assert.deepEqual(relay.extraEndpoints, []);
+
+  relay.staleEndpoint = true;
+  relay.deleteError = 'management API down';
+  await assert.rejects(
+    () => tunnel.clearEndpoints({ tokenSource, label: 'zh-test', version: 't', log: quiet }),
+    /management API down/,
+  );
+  assert.equal(relay.staleEndpoint, true);
+});
+
+test('hub recovery: clearEndpoints failure on owner probe enters error state, keeps marker, counts no conflict, and recovers', async () => {
+  const relay = fakeRelay();
+  seedTunnel(relay, { tunnelId: 'only' });
+  relay.staleEndpoint = true;
+  relay.deleteError = 'delete endpoint failed';
+  const hubPort = port();
+  const ownerHub = hub({ port: hubPort, tokenSource: tokens(hubPort), connectTimeoutMs: 150 });
+  fs.writeFileSync(ownerHub.ownerFile, '');
+  ownerHub.start();
+  try {
+    await until(() => ownerHub.tunnel.state === 'error' && /delete endpoint failed/.test(ownerHub.tunnel.error || ''), 3000, 'error state after clearEndpoints failure');
+    assert.ok(fs.existsSync(ownerHub.ownerFile), 'owner marker is preserved on outage');
+    assert.equal(ownerHub.conflictTimes.length, 0, 'clearEndpoints failure is not counted as a conflict');
+    assert.equal(relay.host, null, 'did not host while clearEndpoints failed');
+
+    relay.deleteError = null;
+    await until(() => ownerHub.tunnel.state === 'hosting', 3000, 'owner reclaims once clearEndpoints succeeds');
+    assert.equal(relay.staleEndpoint, false, 'stale endpoint removed on recovery');
+    assert.equal(ownerHub.conflictTimes.length, 0);
+  } finally { await ownerHub.stop(); }
+});
+
+test('hub recovery: stop() awaits an asynchronous endpoint release before resolving', async () => {
+  const relay = fakeRelay();
+  relay.disposeDelayMs = 150;
+  const hubPort = port();
+  const ownerHub = hub({ port: hubPort, tokenSource: tokens(hubPort), machineLabel: 'Hub-Async' });
+  ownerHub.start();
+  await until(() => ownerHub.tunnel.state === 'hosting', 3000, 'hosting');
+  assert.ok(relay.host, 'endpoint active before stop');
+
+  let stopFinished = false;
+  const stopPromise = ownerHub.stop().then(() => { stopFinished = true; });
+  await sleep(40);
+  assert.equal(stopFinished, false, 'stop() has not resolved while async dispose is still running');
+  assert.ok(relay.host, 'endpoint still held until async dispose completes');
+
+  await stopPromise;
+  assert.equal(stopFinished, true);
+  assert.equal(relay.host, null, 'endpoint released when stop() resolves');
+});
+
+test('hub recovery: failed takeover from conflict restarts probe loop as non-owner without racing', async () => {
+  const relay = fakeRelay();
+  const hubPort = port();
+  const ownerHub = hub({ port: hubPort, tokenSource: tokens(hubPort), machineLabel: 'Hub-Conflict', connectTimeoutMs: 150 });
+  ownerHub.start();
+  try {
+    await until(() => ownerHub.tunnel.state === 'hosting', 3000, 'hosting');
+    relay.host.drop(tunnel.TOO_MANY_CONNECTIONS);
+    await until(() => ownerHub.tunnel.state === 'hosting', 3000, 're-hosted after first displacement');
+    relay.host.drop(tunnel.TOO_MANY_CONNECTIONS);
+    await until(() => ownerHub.tunnel.state === 'conflict', 3000, 'conflict after second displacement');
+    assert.equal(fs.existsSync(ownerHub.ownerFile), false, 'marker deleted on conflict');
+
+    relay.staleEndpoint = true;
+    relay.deleteError = 'relay management outage';
+    await assert.rejects(() => ownerHub.takeOver(), /relay management outage/);
+    relay.deleteError = null;
+    await until(() => ownerHub.tunnel.state === 'error', 3000, 'restarted loop sees stale endpoint as error');
+    await sleep(400);
+    assert.equal(relay.deleted, 0, 'restarted loop acts as non-owner and never removes stale endpoint');
+    assert.equal(relay.host, null, 'restarted loop does not race to host');
+  } finally { await ownerHub.stop(); }
 });

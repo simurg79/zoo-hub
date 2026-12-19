@@ -7,7 +7,7 @@ const crypto = require('crypto');
 const { Logger, dataDir } = require('./log');
 const { RooWatcher, resolveRooTasksDir } = require('./roo');
 const { MachineLink } = require('./uplink');
-const { HubRole } = require('./hub');
+const { HubRole, ownerFilePath } = require('./hub');
 const { TokenSource } = require('./tunnel');
 const { HubTree, statusText, machineStatusText, taskDocument } = require('./tree');
 const { AnswerPanels } = require('./panel');
@@ -120,7 +120,7 @@ async function activate(context) {
   };
   const stopHub = () => {
     if (!r.hub) return;
-    r.hub.stop(); r.hub = null;
+    r.hub.stop().catch((e) => log.warn(`hub: stop failed: ${e.message}`)); r.hub = null;
     vscode.commands.executeCommand('setContext', 'zooHub.hubEnabled', false);
     render();
   };
@@ -172,13 +172,17 @@ async function activate(context) {
     const st = r.hub.snapshot();
     const tunnelState = r.hub.role === 'host' ? r.hub.tunnel.state : st && st.tunnel && st.tunnel.state;
     if (tunnelState === 'hosting') { vscode.window.showInformationMessage('Zoo Hub: this computer already hosts the hub'); return; }
-    const owner = (r.hub.role === 'host' ? r.hub.tunnel.owner : st && st.tunnel && st.tunnel.owner) || 'the other computer';
-    const choice = await vscode.window.showWarningMessage(`Take over the hub from ${owner}? ${owner} will stop hosting.`, { modal: true }, 'Take over');
+    const owner = r.hub.role === 'host' ? r.hub.tunnel.owner : st && st.tunnel && st.tunnel.owner;
+    const text = owner
+      ? `Take over the hub from ${owner}? ${owner} will stop hosting.`
+      : 'Take over the hub? Any other hub will stop hosting, and leftover relay connections are removed.';
+    const choice = await vscode.window.showWarningMessage(text, { modal: true }, 'Take over');
     if (choice !== 'Take over' || !r.hub) return;
     try { await r.hub.takeOver(); } catch (e) { vscode.window.showErrorMessage(`Zoo Hub: take over failed: ${e.message}`); }
   }));
   reg('zooHub.disableHub', hubCommand(() => {
     try { fs.unlinkSync(flagFile); } catch { /* not enabled */ }
+    try { fs.unlinkSync(ownerFilePath()); } catch (e) { if (e.code !== 'ENOENT') log.warn(`hub: cannot delete the hub owner marker: ${e.message}`); }
     stopHub();
     vscode.window.showInformationMessage('Zoo Hub: this computer no longer shows all machines.');
   }));
@@ -273,19 +277,23 @@ async function activate(context) {
   context.subscriptions.push({ dispose: stopAll }, view, status, channel, tree);
 }
 
-function stopAll() {
+/** Resolves once the hub has released its relay endpoint, so VS Code can wait for it on reload or close. */
+async function stopAll() {
   const r = running;
   if (!r || r.stopped) return;
   r.stopped = true;
   for (const t of r.timers) { clearInterval(t); clearTimeout(t); }
   try { if (r.link) r.link.stop(); } catch { /* ignore */ }
-  try { if (r.hub) r.hub.stop(); } catch { /* ignore */ }
+  let hubStopped = Promise.resolve();
+  try { if (r.hub) hubStopped = r.hub.stop(); } catch { /* ignore */ }
   try { if (r.roo) r.roo.dispose(); } catch { /* ignore */ }
+  // Dispose synchronously: a late dispose would remove commands a following activate() registered again.
   for (const d of r.disposables) { try { d.dispose(); } catch { /* ignore */ } }
   try { if (r.statusFile) fs.unlinkSync(r.statusFile); } catch { /* ignore */ }
+  try { await hubStopped; } catch { /* ignore */ }
   try { r.log.info('Zoo Hub stopped'); r.log.dispose(); } catch { /* ignore */ }
 }
 
-function deactivate() { stopAll(); }
+function deactivate() { return stopAll(); }
 
 module.exports = { activate, deactivate };

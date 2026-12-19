@@ -1,4 +1,5 @@
 'use strict';
+const fs = require('fs');
 const net = require('net');
 const path = require('path');
 const { EventEmitter } = require('events');
@@ -13,6 +14,11 @@ const { dataDir } = require('./log');
 const INCOMPATIBLE_RETRY_MS = 5 * 60000;
 const MAX_SEEN = 2000;
 const TRAFFIC_SAVE_MS = 60000;
+const CONFLICT_WINDOW_MS = 5 * 60000;
+const CONFLICT_LIMIT = 2;
+const RELEASE_TIMEOUT_MS = 3000;
+const CONFLICT_TEXT = 'Automatic hub recovery stopped: another hub is competing for the relay. Disable or stop the extra hub, then run Take over the hub.';
+const ownerFilePath = () => path.join(dataDir(), 'hub-owner');
 
 /** Viewer state in parts, so no single message carries every window. */
 function writeState(write, st) {
@@ -34,7 +40,8 @@ class HubRole extends EventEmitter {
     this.machineLabel = o.machineLabel || null; this.answerTimeoutMs = o.answerTimeoutMs === undefined ? 5000 : o.answerTimeoutMs;
     this.hostBackoffMs = o.hostBackoffMs === undefined ? 2000 : o.hostBackoffMs;
     this.connectTimeoutMs = o.connectTimeoutMs || 45000;
-    this.endHosting = null; this.taking = false;
+    this.endHosting = null; this.taking = false; this.loopGeneration = 0; this.conflictTimes = [];
+    this.ownerFile = o.ownerFile || ownerFilePath();
     this.trafficFile = o.trafficFile || path.join(dataDir(), 'traffic.json'); this.traffic = null; this.trafficTimer = null;
     this.minHeartbeatMs = o.minHeartbeatMs === undefined ? 5000 : o.minHeartbeatMs;
     this.notifyConfig = o.notifyConfig || (() => ({ attention: true, done: true }));
@@ -118,9 +125,46 @@ class HubRole extends EventEmitter {
   }
 
   get ownedElsewhere() { return this.tunnel.state === 'owned-elsewhere'; }
+  /** Not hosting and not trying to: another hub holds the relay, or the conflict limit stopped recovery. */
+  get standingDown() { return this.ownedElsewhere || this.tunnel.state === 'conflict'; }
+
+  isOwner() {
+    try { fs.statSync(this.ownerFile); return true; } catch (e) {
+      if (e.code !== 'ENOENT') this.log.warn(`hub: cannot read ${this.ownerFile}: ${e.message}`);
+      return false;
+    }
+  }
+  markOwner() {
+    try { fs.mkdirSync(path.dirname(this.ownerFile), { recursive: true }); fs.writeFileSync(this.ownerFile, ''); } catch (e) { this.log.warn(`hub: cannot write ${this.ownerFile}: ${e.message}`); }
+  }
+  clearOwner() {
+    try { fs.unlinkSync(this.ownerFile); } catch (e) { if (e.code !== 'ENOENT') this.log.warn(`hub: cannot delete ${this.ownerFile}: ${e.message}`); }
+  }
+
+  clearEndpoints() {
+    return require('./tunnel').clearEndpoints({ tokenSource: this.tokenSource, label: this.tunnelLabel, version: this.version, log: this.log })
+      .then((count) => this.log.info(`hub: removed ${count} relay endpoint(s) before hosting`));
+  }
+
+  /** Release the hosted endpoint, bounded so shutdown never waits on a hung relay. */
+  releaseHost() {
+    const handle = this.hostHandle;
+    this.hostHandle = null;
+    if (!handle) return Promise.resolve();
+    let timer;
+    const bound = new Promise((resolve) => { timer = setTimeout(resolve, RELEASE_TIMEOUT_MS); });
+    return Promise.race([handle.dispose(), bound]).finally(() => clearTimeout(timer));
+  }
+
+  /** Records a displacement by another host; true once the limit is reached within the window. */
+  recordConflict(now = Date.now()) {
+    this.conflictTimes = this.conflictTimes.filter((at) => now - at < CONFLICT_WINDOW_MS);
+    this.conflictTimes.push(now);
+    return this.conflictTimes.length >= CONFLICT_LIMIT;
+  }
 
   sweep(wallNow, monoNow) {
-    if (this.ownedElsewhere) { this.model.lastSweep = null; this.model.hubDisconnected = false; return; }
+    if (this.standingDown) { this.model.lastSweep = null; this.model.hubDisconnected = false; return; }
     const wasDisconnected = this.model.hubDisconnected;
     const tunnelOk = !this.useTunnel || this.tunnel.state === 'hosting';
     const tr = this.model.sweep(wallNow, monoNow, tunnelOk);
@@ -178,44 +222,71 @@ class HubRole extends EventEmitter {
     });
   }
 
-  /** Probe before every hosting attempt (unless a confirmed takeover just cleared the way); host until the relay drops us. */
+  startLoop(skipProbe) {
+    this.hostLoop(skipProbe).catch((e) => this.log.error(`hub: tunnel loop stopped: ${(e && e.stack) || e}`));
+  }
+
+  /**
+   * Probe before every hosting attempt (unless a takeover just cleared the way); host until the relay drops us.
+   * Starting a loop ends any earlier one, so only one loop runs at a time.
+   */
   async hostLoop(skipProbe = false) {
     const tunnel = require('./tunnel');
+    const generation = ++this.loopGeneration;
     let backoff = this.hostBackoffMs;
-    const active = () => !this.stopped && this.role === 'host' && !this.ownedElsewhere;
+    const active = () => generation === this.loopGeneration && !this.stopped && this.role === 'host' && !this.standingDown;
     while (active()) {
+      let displaced = false;
       try {
         this.setTunnel({ state: 'connecting', error: null });
         if (!skipProbe) {
-          const answer = await this.askHub({ type: 'hello', role: 'probe', schema: SCHEMA });
+          let answer = null;
+          try {
+            answer = await this.askHub({ type: 'hello', role: 'probe', schema: SCHEMA });
+          } catch (e) {
+            // A connect timeout may be our own stale endpoint; only the remembered owner may remove it.
+            if (!e.connectTimeout || !active() || !this.isOwner()) throw e;
+            this.log.warn(`hub: ${e.message}; this computer was the hub, so removing the stale relay endpoint`);
+            await this.clearEndpoints();
+          }
           if (!active()) break;
-          if (answer.answered) { this.stepDown(answer.owner, `${answer.owner} already hosts the hub`); break; }
-          this.log.info(`hub: no other hub answers (${answer.noHub}); hosting`);
+          if (answer && answer.answered) { this.stepDown(answer.owner, `${answer.owner} already hosts the hub`); break; }
+          if (answer) this.log.info(`hub: no other hub answers (${answer.noHub}); hosting`);
         }
         skipProbe = false;
         const ended = new Promise((resolve) => { this.endHosting = resolve; });
-        this.hostHandle = await tunnel.hostTunnel({
+        const handle = await tunnel.hostTunnel({
           tokenSource: this.tokenSource, label: this.tunnelLabel, port: this.port, log: this.log, version: this.version,
-          onStatus: (s) => {
-            if (s !== 'disconnected' || !this.endHosting) return;
+          onStatus: (s, previous, reason) => {
+            if (s !== 'disconnected' || generation !== this.loopGeneration || !this.endHosting) return;
             if (this.tunnel.state === 'hosting') this.setTunnel({ state: 'connecting', error: null });
-            this.endHosting('the relay host connection ended');
+            displaced = reason === tunnel.TOO_MANY_CONNECTIONS;
+            this.endHosting(displaced ? 'another host connected to the hub tunnel' : `the relay host connection ended (reason ${reason})`);
           },
         });
-        if (!active()) break;
+        if (!active()) { await handle.dispose(); break; }
+        this.hostHandle = handle;
         backoff = this.hostBackoffMs;
         this.setTunnel({ state: 'hosting', tunnelId: this.hostHandle.tunnelId, error: null });
+        this.markOwner();
         this.log.info(`hub: hosting private tunnel ${this.hostHandle.tunnelId}`);
         const why = await ended;
         if (!active()) break;
+        if (displaced && this.recordConflict()) {
+          this.log.warn(`hub: ${why} again within 5 minutes; stopping automatic recovery`);
+          this.clearOwner();
+          this.dropLocalState();
+          this.setTunnel({ state: 'conflict', tunnelId: null, error: CONFLICT_TEXT });
+          break;
+        }
         this.log.warn(`hub: ${why}; checking for another hub before hosting again`);
       } catch (e) {
         if (!active()) break;
         this.setTunnel({ state: 'error', error: e.message });
         this.log.warn(`hub: could not host the tunnel: ${e.message}; retrying in ${Math.round(backoff / 1000)} s`);
       } finally {
-        this.endHosting = null;
-        if (this.hostHandle) { this.hostHandle.dispose(); this.hostHandle = null; }
+        // A replaced loop must not touch the newer loop's resolver or endpoint.
+        if (generation === this.loopGeneration) { this.endHosting = null; await this.releaseHost(); }
       }
       if (!active()) break;
       await sleep(backoff);
@@ -225,38 +296,67 @@ class HubRole extends EventEmitter {
 
   /** Another computer hosts: show only its name and send this computer's uplinks to the relay. */
   stepDown(owner, why) {
-    if (this.role !== 'host') return;
+    if (this.role !== 'host') return Promise.resolve();
     this.log.warn(`hub: ${why}; this computer does not host the hub until you take over`);
+    this.clearOwner();
+    const released = this.releaseHost();
     if (this.endHosting) this.endHosting('stepped down');
-    if (this.hostHandle) { this.hostHandle.dispose(); this.hostHandle = null; }
+    this.dropLocalState();
+    this.setTunnel({ state: 'owned-elsewhere', owner: owner || 'another computer', tunnelId: null, error: null });
+    return released;
+  }
+
+  /** Not hosting: forget the model and alerts and send local uplinks to whichever hub holds the relay. */
+  dropLocalState() {
     this.model = new HubModel({ minHeartbeatMs: this.minHeartbeatMs });
     this.pending.clear();
     for (const s of this.owners.values()) s.destroy();
     this.owners.clear();
-    this.setTunnel({ state: 'owned-elsewhere', owner: owner || 'another computer', tunnelId: null, error: null });
   }
 
   /**
-   * After the user confirms. Results:
+   * After the user confirms; allowed from any state except hosting, and clears the conflict stop. Results:
    * 1. 'sent': a viewer passed it to the host window.
-   * 2. 'already' / 'busy': hosting, or a hosting attempt is under way; nothing changes.
-   * 3. 'hosting': the old hub answered tookOver or no hub answered; this hub hosts at once.
-   * 4. Error: the relay could not be reached; still not hosting.
+   * 2. 'already' / 'busy': hosting, or a takeover is under way; nothing changes.
+   * 3. 'hosting': the old hub answered tookOver, or no hub answered (including a connect timeout on a stale
+   *    endpoint); leftover endpoints are removed and this hub hosts at once.
+   * 4. Error: the relay could not be reached. From owned-elsewhere the hub stays there; otherwise the
+   *    normal probe-first loop restarts.
    */
   async takeOver() {
     if (this.role === 'viewer') { if (this.viewerWrite) this.viewerWrite({ type: 'takeOver' }); return 'sent'; }
     if (this.role !== 'host' || !this.useTunnel) return 'busy';
     if (this.tunnel.state === 'hosting') return 'already';
-    if (!this.ownedElsewhere || this.taking) return 'busy';
+    if (this.taking) return 'busy';
     this.taking = true;
+    const fromOwnedElsewhere = this.ownedElsewhere;
+    this.conflictTimes = [];
+    const generation = ++this.loopGeneration;
+    if (this.endHosting) this.endHosting('taking over');
+    const current = () => generation === this.loopGeneration && !this.stopped && this.role === 'host';
     try {
-      const answer = await this.askHub({ type: 'hello', role: 'takeOver', schema: SCHEMA, by: this.machineLabel });
-      if (this.stopped || this.role !== 'host' || !this.ownedElsewhere) return 'busy';
-      this.log.info(`hub: taking over the hub (${answer.answered ? `${answer.owner || 'old hub'} answered ${answer.type}` : answer.noHub})`);
+      let outcome;
+      try {
+        const answer = await this.askHub({ type: 'hello', role: 'takeOver', schema: SCHEMA, by: this.machineLabel });
+        outcome = answer.answered ? `${answer.owner || 'old hub'} answered ${answer.type}` : answer.noHub;
+      } catch (e) {
+        if (!e.connectTimeout) throw e;
+        outcome = e.message;
+      }
+      if (!current()) return 'busy';
+      await this.clearEndpoints();
+      if (!current()) return 'busy';
+      this.log.info(`hub: taking over the hub (${outcome})`);
       this.model = new HubModel({ minHeartbeatMs: this.minHeartbeatMs });
       this.setTunnel({ state: 'connecting', owner: null, error: null });
-      this.hostLoop(true).catch((e) => this.log.error(`hub: tunnel loop stopped: ${(e && e.stack) || e}`));
+      this.startLoop(true);
       return 'hosting';
+    } catch (e) {
+      if (current() && !fromOwnedElsewhere) {
+        this.setTunnel({ state: 'connecting', owner: null, error: null });
+        this.startLoop(false);
+      }
+      throw e;
     } finally { this.taking = false; }
   }
 
@@ -299,7 +399,7 @@ class HubRole extends EventEmitter {
           return;
         }
         if (m.role === 'uplink' && typeof m.machineId === 'string' && m.machineId) {
-          if (this.ownedElsewhere) {
+          if (this.standingDown) {
             kind = 'rejected';
             write({ type: 'reject', reason: 'notOwner', owner: this.tunnel.owner });
             sock.end();
@@ -472,12 +572,14 @@ class HubRole extends EventEmitter {
     return s;
   }
 
-  stop() {
+  /** Resolves after the hosted relay endpoint is released (bounded), so a reload leaves no stale endpoint. */
+  async stop() {
     this.stopped = true;
     clearTimeout(this.retryTimer); clearInterval(this.sweepTimer); clearTimeout(this.publishTimer); clearInterval(this.trafficTimer);
     if (this.traffic) this.traffic.save();
+    const released = this.releaseHost();
     if (this.endHosting) this.endHosting('stopped');
-    if (this.hostHandle) { this.hostHandle.dispose(); this.hostHandle = null; }
+    await released;
     for (const s of this.sockets) s.destroy();
     this.sockets.clear(); this.owners.clear(); this.viewers.clear(); this.pending.clear();
     if (this.server) { try { this.server.close(); } catch { /* ignore */ } this.server = null; }
@@ -486,4 +588,4 @@ class HubRole extends EventEmitter {
   }
 }
 
-module.exports = { HubRole };
+module.exports = { HubRole, ownerFilePath };
