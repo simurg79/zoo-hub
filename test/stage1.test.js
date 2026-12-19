@@ -136,9 +136,11 @@ test('initial load reads only the open task and defers only eligible follow-ups'
         assert.strictEqual(open.parentTaskId, null);
         assert.strictEqual(open.state, expected, 'only an eligible saved ask bypasses the grace period');
         if (suggestions.length) {
+          assert.deepStrictEqual(open.suggestions, [{ answer: 'main', mode: null }]);
           assert.ok(open.alertAfter >= before + delay + 3000 && open.alertAfter <= Date.now() + delay + 3000,
             'an eligible saved ask gets the configured delay and margin from first view');
         } else {
+          assert.strictEqual(open.suggestions, null);
           assert.strictEqual(open.alertAfter, null);
         }
       } finally { w.dispose(); }
@@ -163,9 +165,12 @@ test('live follow-up Roo may auto-answer: needs answer at once, alertAfter = ask
       const t = w.tasks.get('T');
       if (extra === null) { assert.equal(t.alertAfter || null, null, JSON.stringify(config)); assert.equal(t.state, 'running'); continue; }
       assert.equal(t.state, 'needs_answer');
+      assert.deepEqual(t.suggestions, [{ answer: 'main', mode: null }]);
+      assert.deepEqual(w.snapshot()[0].suggestions, [{ answer: 'main', mode: null }]);
       assert.ok(t.alertAfter >= before + extra && t.alertAfter <= Date.now() + extra, JSON.stringify(config));
       api.emit('taskAskResponded', 'T');
       assert.equal(w.tasks.get('T').alertAfter, null, 'cleared when the ask resolves');
+      assert.equal(w.tasks.get('T').suggestions, null, 'suggestions cleared when the ask resolves');
     } finally { w.dispose(); }
   }
   const { api, w } = await watcher(null, { getConfiguration: () => cases[0][0] });
@@ -186,8 +191,10 @@ test('saved follow-up: default delay without a live API, configured delay with o
   try {
     const q = d.tasks.get('q').t;
     assert.equal(q.state, 'needs_answer', 'shows Needs answer at once');
+    assert.deepEqual(q.suggestions, [{ answer: 'main', mode: null }]);
     assert.ok(q.alertAfter >= now + 5000 - 50 && q.alertAfter <= Date.now() + 5000, `${q.alertAfter - now}`);
     assert.equal(d.tasks.get('n').t.state, 'running', 'other asks keep the 30 s grace');
+    assert.equal(d.tasks.get('n').t.suggestions, null);
     assert.equal(d.tasks.get('n').t.alertAfter, null);
     const firstSeen = d.tasks.get('q').firstSeen;
     await d.load('q', true);
@@ -199,6 +206,7 @@ test('saved follow-up: default delay without a live API, configured delay with o
     settings = { autoApprovalEnabled: false };
     await d.load('q', true);
     assert.equal(d.tasks.get('q').t.state, 'running', 'not eligible: 30 s grace applies');
+    assert.equal(d.tasks.get('q').t.suggestions, null);
     assert.equal(d.tasks.get('q').t.alertAfter, null);
   } finally { d.stop(); }
   const d2 = new DiskTasks({ dir, log: quiet, rescanMs: 60000, defaultFollowupDelayMs: 2000 });
@@ -416,7 +424,7 @@ test('schema: a client marks a schema 1 hub incompatible (welcome without a matc
     link.start(); viewer.start();
     await until(() => link.state === 'incompatible', 3000, 'uplink incompatible');
     await until(() => viewer.role === 'incompatible', 3000, 'viewer incompatible');
-    assert.match(link.lastError, /schema 1.*Zoo Hub 0\.2\.0 uses schema 3/);
+    assert.match(link.lastError, new RegExp(`schema 1.*Zoo Hub 0\\.2\\.0 uses schema ${SCHEMA}`));
     assert.equal(viewer.viewerState, null, 'state before a matching welcome is not used');
   } finally { link.stop(); viewer.stop(); server.close(); }
 });

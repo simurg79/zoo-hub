@@ -4,7 +4,7 @@ class EventEmitter { constructor() { this.l = []; this.event = (f) => { this.l.p
 class TreeItem { constructor(label, state) { this.label = label; this.collapsibleState = state; } }
 class ThemeIcon { constructor(id, color) { this.id = id; this.color = color; } }
 class ThemeColor { constructor(id) { this.id = id; } }
-class MarkdownString { constructor() { this.value = ''; } appendMarkdown(s) { this.value += s; return this; } appendCodeblock(s) { this.value += `\n\`\`\`\n${s}\n\`\`\`\n`; return this; } }
+class MarkdownString { constructor() { this.value = ''; } appendMarkdown(s) { this.value += s; return this; } appendText(s) { this.value += s.replace(/[\\`*_{}[\]()#+\-.!<>|]/g, '\\$&').replace(/\n/g, '\n\n'); return this; } appendCodeblock(s) { this.value += `\n\`\`\`\n${s}\n\`\`\`\n`; return this; } }
 const state = { commands: new Map(), contexts: {}, messages: [], config: {}, extensions: {}, treeProviders: {}, statusItems: [], views: {}, contentProviders: {}, shownDocuments: [] };
 module.exports = {
   __state: state, EventEmitter, TreeItem, ThemeIcon, ThemeColor, MarkdownString,

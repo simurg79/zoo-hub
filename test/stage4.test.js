@@ -494,13 +494,13 @@ test('traffic: tunnel uplinks counted, direct uplinks and viewers not; restart k
   }
 });
 
-test('schema: a schema 3 hub rejects a schema 2 uplink', async () => {
+test('schema: a schema 4 hub rejects a schema 2 uplink', async () => {
   const p = port();
   const hub = new HubRole({ log: quiet, port: p, useTunnel: false, version: 't' });
   hub.start();
   try {
     await until(() => hub.role === 'host', 3000, 'host');
-    assert.equal(SCHEMA, 3);
+    assert.equal(SCHEMA, 4);
     const old = await rawUplink(p, { machineId: 'OLD', schema: 2 });
     await until(() => old.got.length, 2000, 'answer');
     assert.deepEqual(old.got.map((m) => m.type), ['reject']);

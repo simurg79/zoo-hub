@@ -186,13 +186,18 @@ async function activate(context) {
   }));
   reg('zooHub.forgetMachine', hubCommand((node) => { if (node && node.machineId && r.hub) r.hub.forget(node.machineId); }));
   const taskDocs = new Map();
-  r.disposables.push(vscode.workspace.registerTextDocumentContentProvider('zoohub-task', { provideTextDocumentContent: (uri) => taskDocs.get(uri.path) || '' }));
+  const taskDocChanged = new vscode.EventEmitter();
+  r.disposables.push(taskDocChanged);
+  r.disposables.push(vscode.workspace.registerTextDocumentContentProvider('zoohub-task', { onDidChange: taskDocChanged.event, provideTextDocumentContent: (uri) => taskDocs.get(uri.path) || '' }));
   reg('zooHub.showTask', hubCommand(async (detail) => {
     if (!detail || typeof detail.taskId !== 'string') return;
     const key = `/${detail.taskId}`;
     taskDocs.set(key, taskDocument(detail));
     if (taskDocs.size > 50) taskDocs.delete(taskDocs.keys().next().value);
-    const doc = await vscode.workspace.openTextDocument(vscode.Uri.parse(`zoohub-task:${key}`));
+    const uri = vscode.Uri.parse(`zoohub-task:${key}`);
+    // VS Code reuses an open document; firing the change makes it re-read the latest question.
+    taskDocChanged.fire(uri);
+    const doc = await vscode.workspace.openTextDocument(uri);
     await vscode.window.showTextDocument(doc, { preview: true });
   }));
   reg('zooHub.showLog', () => channel.show());
