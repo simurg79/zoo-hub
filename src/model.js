@@ -1,5 +1,5 @@
 'use strict';
-const { ATTENTION } = require('./state');
+const { ATTENTION, cleanSuggestions } = require('./state');
 
 const MAX_TASKS_PER_WINDOW = 50;
 const MAX_WINDOWS_PER_MACHINE = 30;
@@ -20,6 +20,7 @@ function normTask(t, offset, now) {
   return {
     taskId: str(t.taskId, 80), parentTaskId: str(t.parentTaskId, 80), title: str(t.title, 160), mode: str(t.mode, 40),
     state: str(t.state, 30) || 'unknown', detail: whole(t.detail),
+    suggestions: t.state === 'needs_answer' ? cleanSuggestions(t.suggestions) : null,
     stateSince: since === null ? now : since + off, localSince: since, lastActivityAt: act === null ? now : act + off,
     costUsd: num(t.costUsd), source: str(t.source, 10), isSubtask: t.isSubtask === true,
     alertAfter: alertAfter === null ? null : alertAfter + off, inactive: t.inactive === true,

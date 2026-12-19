@@ -240,7 +240,8 @@ Roo's `sendMessage`, `pressPrimaryButton` and `pressSecondaryButton` act on what
 ## 10. Security and compliance
 - Outbound TLS only, with no inbound ports or firewall changes. Tested on Dev Boxes and a physical corpnet machine.
 - The tunnel is **owner-only** (your Entra identity) with no anonymous access. The hub listens on 127.0.0.1 only.
-- Payloads contain truncated titles and questions (120/300 characters). Roo's API keys are never read.
+- Payloads send commands, follow-up questions with suggested answers, and folder paths whole over the owner-only
+  relay. Titles and other details stay truncated (120/300 characters). Roo's API keys are never read.
 - **Distribution:** build a `.vsix` and install it from an ADO repo or file share. Don't use OneDrive (F18).
 
 ## 11. Open questions and risks

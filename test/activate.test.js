@@ -73,6 +73,23 @@ test('activate(): beacon reports live Roo tasks and saved-file tasks; on Windows
     assert.match(detailText, /Task: Investigate checkpoint stall/);
     assert.match(detailText, /State: Needs approval/);
     assert.match(detailText, /pg_ctl restart/);
+    const contentProvider = vscode.__state.contentProviders['zoohub-task'];
+    const changedUris = [];
+    const changeSub = contentProvider.onDidChange((uri) => changedUris.push(uri.toString()));
+    try {
+      const baseDetail = { title: 'Question task', state: 'Question', taskState: 'needs_answer', machine: 'box', folder: '/work', taskId: 'q-refresh' };
+      await vscode.commands.executeCommand('zooHub.showTask', { ...baseDetail, detail: 'First question?', suggestions: [{ answer: 'Option A', mode: null }] });
+      assert.equal(changedUris.length, 1);
+      assert.equal(changedUris[0], 'zoohub-task:/q-refresh');
+      assert.match(vscode.__state.shownDocuments[1].getText(), /First question\?/);
+      await vscode.commands.executeCommand('zooHub.showTask', { ...baseDetail, detail: 'Second question?', suggestions: [{ answer: 'Option B', mode: 'code' }] });
+      assert.equal(changedUris.length, 2, 'second click fires onDidChange for the reused document URI');
+      assert.equal(changedUris[1], 'zoohub-task:/q-refresh');
+      const refreshedText = vscode.__state.shownDocuments[2].getText();
+      assert.match(refreshedText, /Second question\?/);
+      assert.match(refreshedText, /1\. Option B \(switches to mode: code\)/);
+      assert.ok(!refreshedText.includes('First question?'), 'stale question is replaced');
+    } finally { changeSub.dispose(); }
     const sb = vscode.__state.statusItems.filter((item) => item.command === 'zooHub.tasks.focus').pop();
     await until(() => /bell-dot\) 1/.test(sb.text), 3000, 'status bar attention count');
     await until(() => toasts.length >= 1, 3000, 'host toast');

@@ -2,13 +2,14 @@
 const os = require('os');
 const path = require('path');
 
-const SCHEMA = 3;
+const SCHEMA = 4;
 const DEFAULT_HUB_PORT = 47116;
 const DEFAULT_TUNNEL_LABEL = 'zoohub-ext';
 const DEVTUNNELS_RESOURCE = '46da2f7e-b5ef-422a-88d4-2a7f9de6a0b2';
 const MAX_LINE = 1024 * 1024;           // any link that may cross the relay
 const LOCAL_MAX_LINE = 8 * 1024 * 1024; // local-only links
 const TOO_LONG = '(command too long to send)';
+const QUESTION_TOO_LONG = '(question too long to send)';
 const SHORT_DETAIL = 300;
 const ENVELOPE_BYTES = 256;
 
@@ -56,18 +57,21 @@ function ndjson(stream, onMessage, onError, maxLine = MAX_LINE) {
 const byteSize = (obj) => Buffer.byteLength(JSON.stringify(obj));
 
 /**
- * The window as one message within MAX_LINE, or null if it cannot fit. Only command details exceed
- * SHORT_DETAIL; they are replaced, largest first, by TOO_LONG. Nothing is cut mid-text.
+ * The window as one message within MAX_LINE, or null if it cannot fit. Only commands and follow-up
+ * questions (with their suggestions) exceed SHORT_DETAIL; they are replaced whole, largest first.
+ * Nothing is cut mid-text.
  */
 function fitWindow(w) {
   const budget = MAX_LINE - ENVELOPE_BYTES;
   if (byteSize(w) <= budget) return w;
   const tasks = (w.tasks || []).map((t) => ({ ...t }));
   const fitted = { ...w, tasks };
-  const long = tasks.filter((t) => typeof t.detail === 'string' && t.detail.length > SHORT_DETAIL)
-    .sort((a, b) => b.detail.length - a.detail.length);
+  const question = (t) => t.state === 'needs_answer';
+  const size = (t) => (typeof t.detail === 'string' ? t.detail.length : 0)
+    + (question(t) && t.suggestions ? JSON.stringify(t.suggestions).length : 0);
+  const long = tasks.filter((t) => size(t) > SHORT_DETAIL).sort((a, b) => size(b) - size(a));
   for (const t of long) {
-    t.detail = TOO_LONG;
+    if (question(t)) { t.detail = QUESTION_TOO_LONG; t.suggestions = null; } else t.detail = TOO_LONG;
     if (byteSize(fitted) <= budget) return fitted;
   }
   return null;
@@ -78,6 +82,6 @@ function median(arr) { if (!arr.length) return null; const s = [...arr].sort((a,
 function pushCapped(arr, v, cap) { arr.push(v); if (arr.length > cap) arr.shift(); }
 
 module.exports = {
-  SCHEMA, DEFAULT_HUB_PORT, DEFAULT_TUNNEL_LABEL, DEVTUNNELS_RESOURCE, MAX_LINE, LOCAL_MAX_LINE, TOO_LONG,
+  SCHEMA, DEFAULT_HUB_PORT, DEFAULT_TUNNEL_LABEL, DEVTUNNELS_RESOURCE, MAX_LINE, LOCAL_MAX_LINE, TOO_LONG, QUESTION_TOO_LONG,
   localEndpoint, ndjson, fitWindow, sleep, median, pushCapped,
 };
