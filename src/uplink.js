@@ -267,12 +267,14 @@ class MachineLink extends EventEmitter {
 
   /** Roo's own shutdown save lands after the pipe closes, so the cutoff waits closureDelayMs. */
   scheduleClosure(workspace) {
+    // Timers can fire before the wall clock has advanced closureDelayMs.
+    const earliest = Date.now() + this.closureDelayMs;
     const timer = setTimeout(() => {
       this.closureTimers.delete(timer);
       if (this.stopped || !this.disk) return;
       const key = folderKey(workspace);
       for (const w of this.windows.values()) if (w.source !== 'disk' && w.rooVersion && folderKey(w.workspace) === key) return;
-      this.disk.folderClosed(workspace, Date.now()).catch((e) => this.log.warn(`rereading closed folder failed: ${e.message}`));
+      this.disk.folderClosed(workspace, Math.max(Date.now(), earliest)).catch((e) => this.log.warn(`rereading closed folder failed: ${e.message}`));
     }, this.closureDelayMs);
     this.closureTimers.add(timer);
   }

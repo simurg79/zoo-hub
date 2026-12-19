@@ -27,5 +27,5 @@ net.connect = (target, ...args) => {
   return socket;
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function until(fn, ms, what) { const end = Date.now() + ms; for (;;) { const v = fn(); if (v) return v; if (Date.now() > end) throw new Error(`timed out waiting for: ${what}`); await sleep(50); } }
+async function until(fn, ms, what) { const end = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > end) throw new Error(`timed out waiting for: ${what}`); await sleep(50); } }
 module.exports = { until, sleep, quiet: { info() {}, warn() {}, error(m) { console.error(m); } } };
