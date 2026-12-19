@@ -10,6 +10,7 @@ const { MachineLink } = require('./uplink');
 const { HubRole } = require('./hub');
 const { TokenSource } = require('./tunnel');
 const { HubTree, statusText, machineStatusText, taskDocument } = require('./tree');
+const { AnswerPanels } = require('./panel');
 const toast = require('./toast');
 const { windowRole } = require('./role');
 const { DEFAULT_HUB_PORT, DEFAULT_TUNNEL_LABEL, SCHEMA, localEndpoint } = require('./protocol');
@@ -17,7 +18,7 @@ const { DEFAULT_HUB_PORT, DEFAULT_TUNNEL_LABEL, SCHEMA, localEndpoint } = requir
 let running = null;
 
 const HUB_COMMANDS = ['zooHub.enableHub', 'zooHub.disableHub', 'zooHub.refresh', 'zooHub.renameMachine', 'zooHub.forgetMachine', 'zooHub.takeOverHub'];
-const ALL_COMMANDS = [...HUB_COMMANDS, 'zooHub.showTask', 'zooHub.showLog', 'zooHub.status', 'zooHub.signIn'];
+const ALL_COMMANDS = [...HUB_COMMANDS, 'zooHub.showTask', 'zooHub.answerTask', 'zooHub.showLog', 'zooHub.status', 'zooHub.signIn'];
 const WINDOWS_ONLY_TEXT = 'Zoo Hub: Run this from a Windows window on the hub computer.';
 
 /** Random id created once per machine and user in %LOCALAPPDATA%\\ZooHub\\machine-id. */
@@ -82,9 +83,16 @@ async function activate(context) {
   status.command = 'zooHub.tasks.focus';
   const seen = new Set();
   const aliases = () => context.globalState.get('zooHub.aliases', {});
+  const panels = new AnswerPanels({
+    getSnapshot: () => (r.hub ? r.hub.snapshot() : null),
+    hubVersion: version,
+    submit: (request) => (r.hub ? r.hub.submitAnswer(request) : Promise.resolve({ outcome: 'failed', reason: 'The hub is not running in this window.' })),
+  });
+  r.disposables.push(panels);
   const render = () => {
     const st = r.hub ? r.hub.snapshot() : null;
     tree.update(st, aliases());
+    panels.refresh();
     if (!r.hub) { status.hide(); try { view.badge = undefined; } catch { /* older VS Code */ } return; }
     const s = statusText(st);
     status.text = s.text; status.tooltip = s.tooltip; status.show();
@@ -130,6 +138,7 @@ async function activate(context) {
   r.roo = new RooWatcher({ log, tasksDir });
   r.link = new MachineLink({
     log, pipe: localEndpoint('uplink'), identity, diskDir: tasksDir,
+    answerOwn: (request) => r.roo.answer(request),
     diskOptions: { followupSettings: () => r.roo.followupSettings() },
     getOwnWindow: () => ({
       windowId, workspace, rooVersion: r.roo.rooVersion, zooHubVersion: version, tasks: r.roo.api ? r.roo.snapshot() : [],
@@ -189,8 +198,15 @@ async function activate(context) {
   const taskDocChanged = new vscode.EventEmitter();
   r.disposables.push(taskDocChanged);
   r.disposables.push(vscode.workspace.registerTextDocumentContentProvider('zoohub-task', { onDidChange: taskDocChanged.event, provideTextDocumentContent: (uri) => taskDocs.get(uri.path) || '' }));
+  const openPanel = (detail) => panels.open({ machineId: detail.machineId, windowId: detail.windowId, taskId: detail.taskId });
+  const asking = (detail) => detail.taskState === 'needs_answer' || detail.taskState === 'needs_approval';
+  reg('zooHub.answerTask', hubCommand((node) => {
+    const detail = node && (node.detail || node);
+    if (detail && typeof detail.taskId === 'string' && typeof detail.machineId === 'string') openPanel(detail);
+  }));
   reg('zooHub.showTask', hubCommand(async (detail) => {
     if (!detail || typeof detail.taskId !== 'string') return;
+    if (asking(detail) && typeof detail.machineId === 'string') { openPanel(detail); return; }
     const key = `/${detail.taskId}`;
     taskDocs.set(key, taskDocument(detail));
     if (taskDocs.size > 50) taskDocs.delete(taskDocs.keys().next().value);

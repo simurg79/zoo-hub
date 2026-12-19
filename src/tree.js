@@ -3,6 +3,7 @@ const vscode = require('vscode');
 const { ATTENTION } = require('./state');
 const { machineName } = require('./notify');
 const { STATE_TEXT, STATE_ICON, fmtAge, oneLine, baseName } = require('./ui');
+const { askAction } = require('./model');
 
 const STATE_ORDER = { needs_answer: 0, needs_approval: 0, stuck: 1, interrupted: 2, running: 3, waiting_subtask: 4, unknown: 5, done: 6, aborted: 7 };
 
@@ -35,13 +36,13 @@ function buildTree(state, aliases, now = Date.now()) {
   const machines = [...(state.machines || [])];
   if (!machines.length) { out.push(infoNode('Waiting for machines to connect…', 'watch', 'info:wait')); return out; }
   machines.sort((a, b) => (Number(b.online) - Number(a.online)) || (attentionOf(b) - attentionOf(a)) || labelOf(a, aliases).localeCompare(labelOf(b, aliases)));
-  for (const m of machines) out.push(machineNode(m, aliases, now));
+  for (const m of machines) out.push(machineNode(m, aliases, now, state));
   return out;
 }
 
 const shown = (w) => !!w.workspace || w.tasks.length > 0;
 
-function machineNode(m, aliases, now) {
+function machineNode(m, aliases, now, state) {
   const attn = attentionOf(m);
   const name = labelOf(m, aliases);
   const item = new vscode.TreeItem(name, vscode.TreeItemCollapsibleState.Expanded);
@@ -63,12 +64,12 @@ function machineNode(m, aliases, now) {
   tip.appendMarkdown(`**${name}**${wslLine}  \nComputer: \`${m.host || '?'}\`  \nZoo Hub ${m.beaconVersion || '?'}  \n${statusLine} · last heard ${fmtAge(now - m.lastSeen)}${signInLine}`);
   item.tooltip = tip;
   const windows = visible.sort((a, b) => baseName(a.workspace).localeCompare(baseName(b.workspace)));
-  const children = windows.map((w) => windowNode(m, w, now));
+  const children = windows.map((w) => windowNode(m, w, now, state));
   if (!children.length && m.online) children.push(infoNode('No Roo tasks open', 'circle-outline', `info:empty:${m.machineId}`));
   return { kind: 'machine', machineId: m.machineId, item, children };
 }
 
-function windowNode(m, w, now) {
+function windowNode(m, w, now, state) {
   const item = new vscode.TreeItem(baseName(w.workspace) || '(no folder)', vscode.TreeItemCollapsibleState.Expanded);
   const attn = w.stale ? 0 : w.tasks.filter((t) => ATTENTION.has(t.state)).length;
   const fromDisk = w.source === 'disk';
@@ -90,15 +91,15 @@ function windowNode(m, w, now) {
   const order = (a, b) => ((STATE_ORDER[a.state] ?? 5) - (STATE_ORDER[b.state] ?? 5)) || (b.stateSince - a.stateSince);
   roots.sort(order);
   const seen = new Set();
-  const children = roots.map((t) => taskNode(m, w, t, kids, order, seen, now));
+  const children = roots.map((t) => taskNode(m, w, t, kids, order, seen, now, state));
   if (!children.length) children.push(infoNode('No Roo tasks open', 'circle-outline', `info:empty:${m.machineId}:${w.windowId}`));
   return { kind: 'window', item, children };
 }
 
-function taskNode(m, w, t, kids, order, seen, now) {
+function taskNode(m, w, t, kids, order, seen, now, state) {
   seen.add(t.taskId);
   const sub = (kids.get(t.taskId) || []).filter((c) => !seen.has(c.taskId)).sort(order);
-  const childNodes = sub.map((c) => taskNode(m, w, c, kids, order, seen, now));
+  const childNodes = sub.map((c) => taskNode(m, w, c, kids, order, seen, now, state));
   const item = new vscode.TreeItem(t.title || `Task ${t.taskId.slice(0, 8)}`, childNodes.length ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
   const inactive = t.inactive && !w.stale;
   const question = t.state === 'needs_answer';
@@ -128,9 +129,13 @@ function taskNode(m, w, t, kids, order, seen, now) {
   const machine = machineName({ label: m.label || m.host || '?', wslDistro: m.wslDistro });
   tip.appendMarkdown(`\n${t.title ? `Task: ${t.title}  \n` : ''}Machine: ${machine}  \nFolder: ${w.workspace || '—'}${t.mode ? `  \nMode: ${t.mode}` : ''}${typeof t.costUsd === 'number' ? `  \nCost so far: $${t.costUsd.toFixed(2)}` : ''}  \nTask id: \`${t.taskId}\``);
   item.tooltip = tip;
-  const detail = { title: t.title || `Task ${t.taskId.slice(0, 8)}`, state: STATE_TEXT[t.state] || t.state, taskState: t.state, machine, folder: w.workspace, detail: t.detail, suggestions: t.suggestions || null, taskId: t.taskId };
+  const detail = {
+    title: t.title || `Task ${t.taskId.slice(0, 8)}`, state: STATE_TEXT[t.state] || t.state, taskState: t.state, machine, folder: w.workspace,
+    detail: t.detail, suggestions: t.suggestions || null, taskId: t.taskId, machineId: m.machineId, windowId: w.windowId,
+  };
   item.command = { command: 'zooHub.showTask', title: 'Show task', arguments: [detail] };
-  return { kind: 'task', item, children: childNodes };
+  if (askAction(m, w, t, { snapshot: state }).actionable) item.contextValue = 'task-answerable';
+  return { kind: 'task', detail, item, children: childNodes };
 }
 
 /** Read-only detail text for zooHub.showTask. */

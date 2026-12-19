@@ -1,5 +1,6 @@
 'use strict';
-const { ATTENTION, cleanSuggestions } = require('./state');
+const { ATTENTION, ASK_STATES, cleanSuggestions } = require('./state');
+const { TOO_LONG, QUESTION_TOO_LONG } = require('./protocol');
 
 const MAX_TASKS_PER_WINDOW = 50;
 const MAX_WINDOWS_PER_MACHINE = 30;
@@ -21,6 +22,8 @@ function normTask(t, offset, now) {
     taskId: str(t.taskId, 80), parentTaskId: str(t.parentTaskId, 80), title: str(t.title, 160), mode: str(t.mode, 40),
     state: str(t.state, 30) || 'unknown', detail: whole(t.detail),
     suggestions: t.state === 'needs_answer' ? cleanSuggestions(t.suggestions) : null,
+    ask: ASK_STATES.has(t.state) ? str(t.ask, 30) : null,
+    askTs: ASK_STATES.has(t.state) ? num(t.askTs) : null,
     stateSince: since === null ? now : since + off, localSince: since, lastActivityAt: act === null ? now : act + off,
     costUsd: num(t.costUsd), source: str(t.source, 10), isSubtask: t.isSubtask === true,
     alertAfter: alertAfter === null ? null : alertAfter + off, inactive: t.inactive === true,
@@ -187,4 +190,34 @@ class HubModel {
   }
 }
 
-module.exports = { HubModel, ATTENTION, normTask };
+const APPROVAL_ASKS = new Set(['tool', 'command', 'use_mcp_server']);
+const NOT_HERE = ' Answer it in Roo.';
+
+/**
+ * Whether a hub window may answer this task's pending ask (B5). hubStatus = { snapshot, hubVersion }.
+ * Returns { actionable: true } or { actionable: false, reason }. The target re-checks (B4).
+ */
+function askAction(machine, window, task, hubStatus) {
+  const no = (reason) => ({ actionable: false, reason });
+  if (!task || !(task.state === 'needs_answer' || task.state === 'needs_approval')) return no('This task is not waiting on a question or approval.');
+  const snapshot = hubStatus && hubStatus.snapshot;
+  if (!snapshot || snapshot.hubDisconnected || snapshot.incompatible) return no(`The hub is disconnected.${NOT_HERE}`);
+  const tunnel = snapshot.tunnel && snapshot.tunnel.state;
+  if (tunnel && tunnel !== 'hosting' && tunnel !== 'disabled') return no(`The hub is not actively hosting.${NOT_HERE}`);
+  if (!machine || !machine.online) return no(`The machine is offline.${NOT_HERE}`);
+  if (!window) return no(`The window is no longer reported.${NOT_HERE}`);
+  if (window.source === 'disk') return no('This task is shown from saved files and no open VS Code window reports it; answer in Roo.');
+  if (window.stale) return no(`The VS Code window is not responding.${NOT_HERE}`);
+  if (window.apiSilent) return no(`Roo in that window stopped sending live updates.${NOT_HERE}`);
+  if (task.detail === QUESTION_TOO_LONG || task.detail === TOO_LONG) return no(`The request was too long to send to the hub.${NOT_HERE}`);
+  const kindFits = task.state === 'needs_answer' ? task.ask === 'followup' : APPROVAL_ASKS.has(task.ask);
+  if (task.source === 'api' && task.ask && !kindFits) return no(`This kind of request cannot be answered from the hub.${NOT_HERE}`);
+  if (task.source !== 'api' || !kindFits || typeof task.askTs !== 'number') {
+    const hubVersion = (hubStatus && hubStatus.hubVersion) || snapshot.hubVersion;
+    if (hubVersion && window.zooHubVersion !== hubVersion) return no('This VS Code window runs an older Zoo Hub; reload it to answer from the hub.');
+    return no('Zoo Hub has not seen this question live yet; answer in Roo, or it becomes answerable after the task\'s next update.');
+  }
+  return { actionable: true };
+}
+
+module.exports = { HubModel, ATTENTION, APPROVAL_ASKS, normTask, askAction };

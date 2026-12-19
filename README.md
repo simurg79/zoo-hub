@@ -59,6 +59,12 @@ The hub runs only in a Windows window.
   suggested answers, the full command waiting for approval, or its completion summary; click it to open the details.
   A command too long to send shows "(command too long to send)"; a question too long to send shows "(question too
   long to send)".
+- To answer from the hub, click a task that asks a question or needs approval, or use its reply icon. In the answer
+  panel, pick a suggested answer (text in the box is sent before it as a note), send your own text, or **Approve** or
+  **Reject** a command, tool or MCP request. The panel shows **Delivered**, **Refused** or **Failed** with the reason;
+  with no confirmation in 30 seconds it shows Failed. Tasks that can't be answered from the hub (for example from
+  saved files only, or on an offline machine) open read-only with the reason. Messages `answer` and `answerResult`
+  use protocol schema 5, so every window needs this Zoo Hub version.
 - To move the hub, run *Zoo Hub: Show all machines on this computer (enable hub)* on the new computer, then
   *Zoo Hub: Take over the hub* there and confirm; the old computer stops hosting and shows the new one's name. Or
   stop the old hub first (disable it or switch that computer off); the new one then hosts at once. A hub computer
@@ -85,7 +91,7 @@ The hub runs only in a Windows window.
 
 ## Limitations in v0.1.0
 
-- View only: you answer a task in that machine's VS Code.
+- Answering from the hub sends text only; it does not switch Roo's mode. Tool and MCP approvals show a summary only.
 - Notifications appear in every VS Code window on the hub computer, plus one Windows notification.
 - See [docs/review.md](docs/review.md) for the full list and suggested fixes.
 
