@@ -19,7 +19,11 @@ class DiskTasks extends EventEmitter {
     super();
     this.dir = dir; this.log = log; this.recentMs = recentMs; this.askGraceMs = askGraceMs; this.rescanMs = rescanMs; this.fullScanMs = fullScanMs;
     this.defaultFollowupDelayMs = defaultFollowupDelayMs; this.followupSettings = followupSettings;
-    this.tasks = new Map(); this.dirty = new Set(); this.watcher = null; this.timers = []; this.flushTimer = null; this.stopped = false; this.lastFull = 0;
+    this.tasks = new Map(); this.dirty = new Set(); this.timers = []; this.flushTimer = null; this.stopped = false; this.lastFull = 0;
+    this.watching = false; // true after start(): load() alone opens no watches
+    this.watches = new Map(); // '' = the tasks folder, else a task id -> fs.FSWatcher
+    this.failedWatches = new Map(); // same keys -> error text without the folder path
+    this.loggedWatchErrors = new Set();
     this.pinned = new Set(); // ancestors in a task stack: kept whatever their age
     this.closedAt = new Map(); // lower-cased folder -> closure cutoff of its last live window
   }
@@ -46,14 +50,57 @@ class DiskTasks extends EventEmitter {
     if (!this.dir) return;
     try { await fs.promises.access(this.dir); } catch { this.log.info(`no Roo task folder at ${this.dir}`); return; }
     this.settingsKey = JSON.stringify(this.currentSettings());
+    this.watching = true;
     await this.fullScan();
     if (this.stopped) return;
-    try {
-      this.watcher = fs.watch(this.dir, { recursive: true }, (_ev, file) => this.onFs(file));
-      this.watcher.on('error', (e) => { this.log.warn(`watching Roo task files failed (${e.message}); checking every minute instead`); try { this.watcher.close(); } catch { /* ignore */ } this.watcher = null; });
-    } catch (e) { this.log.warn(`cannot watch Roo task files (${e.message}); checking every minute instead`); }
     this.timers.push(setInterval(() => this.periodic().catch((e) => this.log.warn(`task file check failed: ${e.message}`)), this.rescanMs));
     this.log.info(`watching Roo task files: ${this.tasks.size} task(s) changed in the last ${Math.round(this.recentMs / 3600000)} h`);
+  }
+
+  /** Non-recursive watch on the tasks folder (key '') or one task folder; a recursive one blocks on checkpoints/. */
+  openWatch(key) {
+    if (!this.watching || this.stopped || this.watches.has(key)) return;
+    const folder = key ? path.join(this.dir, key) : this.dir;
+    let watcher;
+    try {
+      watcher = fs.watch(folder, key ? () => this.onFs(key) : (_ev, file) => this.onFs(file));
+    } catch (err) { this.watchFailed(key, folder, err); return; }
+    watcher.on('error', (err) => {
+      this.watchFailed(key, folder, err);
+      // Reload even a deleted folder: the tasks watch may be failed too. A failed open is already inside load().
+      if (key) this.onFs(key);
+    });
+    this.watches.set(key, watcher);
+    this.clearFailedWatch(key);
+  }
+
+  closeWatch(key) {
+    const watcher = this.watches.get(key);
+    if (watcher) { try { watcher.close(); } catch { /* ignore */ } this.watches.delete(key); }
+    this.clearFailedWatch(key);
+  }
+
+  watchFailed(key, folder, err) {
+    const watcher = this.watches.get(key);
+    if (watcher) { try { watcher.close(); } catch { /* ignore */ } this.watches.delete(key); }
+    if (this.stopped || !fs.existsSync(folder)) { this.clearFailedWatch(key); return; }
+    const text = String(err && err.message).split(folder).join('').replace(/\s*''\s*/g, ' ').trim();
+    this.failedWatches.set(key, text);
+    if (!this.loggedWatchErrors.has(text)) {
+      this.loggedWatchErrors.add(text);
+      this.log.error(`watching Roo task files failed (${text}), first at ${folder}; retrying every ${Math.round(this.fullScanMs / 60000)} min`);
+    }
+  }
+
+  clearFailedWatch(key) {
+    this.failedWatches.delete(key);
+    // Log a cause again if it returns after every watch recovered.
+    if (!this.failedWatches.size) this.loggedWatchErrors.clear();
+  }
+
+  watchStatus() {
+    const [first] = this.failedWatches.values();
+    return { failed: this.failedWatches.size, error: first === undefined ? null : first };
   }
 
   onFs(file) {
@@ -76,9 +123,9 @@ class DiskTasks extends EventEmitter {
   async fullScan() {
     const now = Date.now();
     this.lastFull = now;
+    this.openWatch('');
     let names;
     try { names = await fs.promises.readdir(this.dir); } catch (e) {
-      // Without a watcher, minute scans log each distinct failure once.
       if (this.readError !== e.message) { this.readError = e.message; this.log.warn(`cannot read Roo task folder ${this.dir}: ${e.message}`); }
       return;
     }
@@ -93,7 +140,9 @@ class DiskTasks extends EventEmitter {
     };
     await Promise.all(Array.from({ length: 16 }, worker));
     let changed = false;
-    for (const id of recent) changed = (await this.load(id, false)) || changed;
+    // Only the full scan re-opens a failed watch; a dirty reload just reads the folder.
+    const retry = new Set([...recent, ...[...this.failedWatches.keys()].filter((key) => key)]);
+    for (const id of retry) changed = (await this.load(id, false, true)) || changed;
     changed = (await this.loadAncestors()) || changed;
     if (changed && !this.stopped) this.emit('changed');
   }
@@ -112,7 +161,7 @@ class DiskTasks extends EventEmitter {
     }
     changed = (await this.loadAncestors()) || changed;
     if (changed) this.emit('changed');
-    if (!this.watcher ? now - this.lastFull > 60000 : now - this.lastFull > this.fullScanMs) await this.fullScan();
+    if (now - this.lastFull > this.fullScanMs) await this.fullScan();
   }
 
   currentSettings() {
@@ -127,15 +176,23 @@ class DiskTasks extends EventEmitter {
   }
 
   /** (Re)read one task folder. Returns true when its report signature, or whether it is present, changed. */
-  async load(id, force) {
+  async load(id, force, retryWatch = false) {
     const dir = path.join(this.dir, id);
+    // Opened before reading so a write in between is not missed.
+    if (retryWatch || !this.failedWatches.has(id)) this.openWatch(id);
     let st;
-    try { st = await fs.promises.stat(path.join(dir, 'ui_messages.json')); } catch { return this.tasks.delete(id); }
+    try { st = await fs.promises.stat(path.join(dir, 'ui_messages.json')); } catch {
+      // Keep watching a new folder until its first ui_messages.json; drop gone or old ones.
+      let folder = null;
+      try { folder = await fs.promises.stat(dir); } catch { /* gone */ }
+      if (!folder || !folder.isDirectory() || Date.now() - folder.mtimeMs > this.recentMs) this.closeWatch(id);
+      return this.tasks.delete(id);
+    }
     let hst = null;
     try { hst = await fs.promises.stat(path.join(dir, 'history_item.json')); } catch { /* optional */ }
     const now = Date.now();
     const mtimeMs = Math.max(st.mtimeMs, hst ? hst.mtimeMs : 0);
-    if (now - mtimeMs > this.recentMs && !this.pinned.has(id)) return this.tasks.delete(id);
+    if (now - mtimeMs > this.recentMs && !this.pinned.has(id)) { this.closeWatch(id); return this.tasks.delete(id); }
     const sig = `${st.mtimeMs}:${st.size}:${hst ? hst.mtimeMs : 0}`;
     const prev = this.tasks.get(id);
     if (!force && prev && prev.sig === sig) return false;
@@ -216,7 +273,7 @@ class DiskTasks extends EventEmitter {
       if (pinned.has(id)) continue;
       this.pinned.delete(id);
       const e = this.tasks.get(id);
-      if (e && Date.now() - e.mtimeMs > this.recentMs) this.tasks.delete(id);
+      if (e && Date.now() - e.mtimeMs > this.recentMs) { this.tasks.delete(id); this.closeWatch(id); }
     }
     return changed;
   }
@@ -235,7 +292,9 @@ class DiskTasks extends EventEmitter {
     this.stopped = true;
     for (const t of this.timers) clearInterval(t);
     clearTimeout(this.flushTimer);
-    if (this.watcher) { try { this.watcher.close(); } catch { /* ignore */ } this.watcher = null; }
+    for (const watcher of this.watches.values()) { try { watcher.close(); } catch { /* ignore */ } }
+    this.watches.clear();
+    this.failedWatches.clear();
   }
 }
 
