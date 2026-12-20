@@ -4,7 +4,7 @@
 
 **Date:** Sunday, Dec 13, 2026, 10 PM PST · **Scope:** design v3 including §13 ([design.md](design.md)), and the extension v0.1.0 source as deployed tonight (this repository: 13 modules, scripts, tests) · **Checked against:** Roo Code source tag v3.53.0 (`packages/types/src/events.ts`, `packages/types/src/message.ts`, `src/extension/api.ts`, and Roo's own delegation tests in `src/__tests__/`) · **No code or machines were changed for this review.**
 
-Line references like `hub.js:41` point to `src/`.
+Line references like `hub.js:41` point to `src/`. Section numbers refer to design v3, available in the repository history of `docs/design.md`.
 
 ## Summary: the holes that matter most
 

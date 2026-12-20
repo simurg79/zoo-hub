@@ -109,7 +109,7 @@ npm test                                   # unit, end-to-end, activation and bu
 node --test prototype/test/state.test.js   # state tests of the transport prototype
 ```
 
-`prototype/` holds the Dev Tunnels transport prototype used for the measurements in the design (section 8).
+`prototype/` holds the Dev Tunnels transport prototype used for the transport measurements behind the design.
 
 ## License
 
