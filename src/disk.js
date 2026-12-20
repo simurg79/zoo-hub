@@ -151,7 +151,8 @@ class DiskTasks extends EventEmitter {
     let changed = false;
     // Only the full scan re-opens a failed watch; a dirty reload just reads the folder.
     // Watched folders with no task are rechecked so their watch closes once they age out.
-    const retry = new Set([...recent, ...[...this.failedWatches.keys(), ...this.watches.keys()].filter((key) => key && !this.tasks.has(key))]);
+    const uncachedWatches = [...this.watches.keys()].filter((key) => key && !this.tasks.has(key));
+    const retry = new Set([...recent, ...[...this.failedWatches.keys()].filter(Boolean), ...uncachedWatches]);
     for (const id of retry) changed = (await this.load(id, false, true)) || changed;
     changed = (await this.loadAncestors()) || changed;
     if (changed && !this.stopped) this.emit('changed');

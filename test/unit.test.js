@@ -261,6 +261,26 @@ test('testlib until(): awaits async predicates until truthy and times out when f
   );
 });
 
+test('saved task files: full scan loads an old folder whose saved files are fresh', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zoohub-fresh-'));
+  const oldSec = (Date.now() - 3 * 24 * 3600 * 1000) / 1000;
+  const makeResumed = (id, agedFiles) => {
+    const folder = path.join(dir, id);
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, 'ui_messages.json'), JSON.stringify([{ ts: Date.now() - 1000, type: 'say', say: 'text', text: `Resumed ${id}` }]));
+    fs.writeFileSync(path.join(folder, 'history_item.json'), JSON.stringify({ status: 'active' }));
+    for (const file of [...agedFiles, '']) fs.utimesSync(path.join(folder, file), oldSec, oldSec);
+  };
+  makeResumed('resumed-hist', ['ui_messages.json']);
+  makeResumed('resumed-ui', ['history_item.json']);
+  const disk = new DiskTasks({ dir, log: { info() {}, warn() {}, error() {} } });
+  try {
+    await disk.fullScan();
+    assert.equal(disk.tasks.has('resumed-hist'), true);
+    assert.equal(disk.tasks.has('resumed-ui'), true);
+  } finally { disk.stop(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('saved task files: shallow watches only, bulk checkpoints/ churn keeps event-loop delay bounded and updates still detected', async () => {
   const { monitorEventLoopDelay } = require('perf_hooks');
   const { spawn } = require('child_process');
@@ -368,23 +388,27 @@ test('saved task files: watch failure handling', async () => {
   const { EventEmitter } = require('events');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zoohub-wfail-'));
   const now = Date.now();
-  const makeTask = (id) => {
+  const makeTask = (id, extra = {}) => {
     const folder = path.join(dir, id);
     fs.mkdirSync(folder, { recursive: true });
     fs.writeFileSync(path.join(folder, 'ui_messages.json'), JSON.stringify([{ ts: now - 1000, type: 'say', say: 'text', text: `Task ${id}` }]));
-    fs.writeFileSync(path.join(folder, 'history_item.json'), JSON.stringify({ status: 'active', workspace: `/work/${id}` }));
+    fs.writeFileSync(path.join(folder, 'history_item.json'), JSON.stringify({ status: 'active', workspace: `/work/${id}`, ...extra }));
     return folder;
   };
   const folder1 = makeTask('t1');
   const folder2 = makeTask('t2');
   const folder3 = makeTask('t3');
-  const folder4 = makeTask('t4');
+  const folder4 = makeTask('t4', { parentTaskId: 'anc' });
+  const ancestorFolder = makeTask('anc');
+  const oldSec = (now - 3 * 24 * 3600 * 1000) / 1000;
+  for (const file of ['ui_messages.json', 'history_item.json', '']) fs.utimesSync(path.join(ancestorFolder, file), oldSec, oldSec);
 
   const origWatch = fs.watch;
   const failErrors = new Map([
     [folder1, new Error(`ENOSPC: System limit reached '${folder1}'`)],
     [folder2, new Error(`ENOSPC: System limit reached '${folder2}'`)],
     [folder3, new Error(`EMFILE: Too many open files '${folder3}'`)],
+    [ancestorFolder, new Error(`ENOSPC: System limit reached '${ancestorFolder}'`)],
   ]);
   const openAttempts = new Map();
   const fakeWatchers = new Map();
@@ -415,11 +439,12 @@ test('saved task files: watch failure handling', async () => {
     assert.equal(openAttempts.size, 0, 'load() without start() must not call fs.watch');
 
     await disk.start();
-    assert.deepEqual(disk.watchStatus(), { failed: 3, error: 'ENOSPC: System limit reached' });
+    assert.ok(disk.pinned.has('anc'), 'old ancestor is pinned');
+    assert.equal(disk.watchStatus().failed, 4);
     // t1 and t2 share one cause after path stripping, so only two distinct errors are logged.
     assert.equal(errors.length, 2, `expected 2 distinct error logs, got: ${JSON.stringify(errors)}`);
-    assert.match(errors[0], /ENOSPC: System limit reached/);
-    assert.match(errors[1], /EMFILE: Too many open files/);
+    assert.ok(errors.some((message) => /ENOSPC: System limit reached/.test(message)), `expected ENOSPC log, got: ${JSON.stringify(errors)}`);
+    assert.ok(errors.some((message) => /EMFILE: Too many open files/.test(message)), `expected EMFILE log, got: ${JSON.stringify(errors)}`);
 
     const attemptsBeforeReload = openAttempts.get(folder1);
     fs.writeFileSync(path.join(folder1, 'history_item.json'), JSON.stringify({ status: 'completed', workspace: '/work/t1' }));
@@ -435,7 +460,7 @@ test('saved task files: watch failure handling', async () => {
     fs.rmSync(folder2, { recursive: true, force: true });
     await disk.load('t2', false);
     assert.equal(disk.failedWatches.has('t2'), false, 'deleted folder cleared from failedWatches');
-    assert.equal(disk.watchStatus().failed, 2);
+    assert.equal(disk.watchStatus().failed, 3);
 
     const expiredSec = (Date.now() - 25 * 3600 * 1000) / 1000;
     fs.utimesSync(path.join(folder3, 'ui_messages.json'), expiredSec, expiredSec);
@@ -443,12 +468,24 @@ test('saved task files: watch failure handling', async () => {
     fs.utimesSync(folder3, expiredSec, expiredSec);
     await disk.load('t3', true);
     assert.equal(disk.failedWatches.has('t3'), false, 'expired folder cleared from failedWatches');
-    assert.deepEqual(disk.watchStatus(), { failed: 1, error: 'ENOSPC: System limit reached' });
+    assert.deepEqual(disk.watchStatus(), { failed: 2, error: 'ENOSPC: System limit reached' });
 
     failErrors.delete(folder1);
+    failErrors.delete(ancestorFolder);
+    const ancestorAttempts = openAttempts.get(ancestorFolder);
     await disk.fullScan();
     assert.equal(openAttempts.get(folder1), attemptsBeforeReload + 1, 'fullScan() retries failed watch');
+    assert.equal(openAttempts.get(ancestorFolder), ancestorAttempts + 1, 'fullScan() retries a pinned old ancestor');
     assert.deepEqual(disk.watchStatus(), { failed: 0, error: null });
+
+    const emptyFolder = path.join(dir, 'empty1');
+    fs.mkdirSync(emptyFolder);
+    await disk.fullScan();
+    assert.equal(disk.watches.has('empty1'), true, 'new folder without ui_messages.json is watched');
+    fs.utimesSync(emptyFolder, oldSec, oldSec);
+    await disk.fullScan();
+    assert.equal(fakeWatchers.get(emptyFolder).closed, true, 'aged-out uncached folder watch is closed');
+    assert.equal(disk.watches.has('empty1'), false);
 
     const watcher1 = fakeWatchers.get(folder1);
     disk.dirty.clear();
