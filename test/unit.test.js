@@ -147,7 +147,7 @@ test('saved task files: state from the last message, newest task per folder only
   const mk = (id, msgs, hist, ageMs = 0) => {
     const d = path.join(dir, id); fs.mkdirSync(d);
     fs.writeFileSync(path.join(d, 'ui_messages.json'), JSON.stringify(msgs)); fs.writeFileSync(path.join(d, 'history_item.json'), JSON.stringify(hist));
-    if (ageMs) { const t = (Date.now() - ageMs) / 1000; fs.utimesSync(path.join(d, 'ui_messages.json'), t, t); fs.utimesSync(d, t, t); }
+    if (ageMs) { const t = (Date.now() - ageMs) / 1000; for (const f of ['ui_messages.json', 'history_item.json', '']) fs.utimesSync(path.join(d, f), t, t); }
   };
   const now = Date.now();
   mk('a', [{ ts: now - 5000, type: 'say', say: 'text', text: 'Port the vector index' }, { ts: now - 60000, type: 'ask', ask: 'followup', text: JSON.stringify({ question: 'Use HNSW or IVF?' }) }], { workspace: 'C:\\git\\pgvector', task: 'Port the vector index', mode: 'code', totalCost: 0.5 });

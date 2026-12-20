@@ -132,16 +132,26 @@ class DiskTasks extends EventEmitter {
     this.readError = null;
     const recent = [];
     let i = 0;
+    const isRecent = (st) => now - st.mtimeMs < this.recentMs;
     const worker = async () => {
       while (i < names.length && !this.stopped) {
         const n = names[i++];
-        try { const st = await fs.promises.stat(path.join(this.dir, n)); if (st.isDirectory() && now - st.mtimeMs < this.recentMs) recent.push(n); } catch { /* removed meanwhile */ }
+        try {
+          const st = await fs.promises.stat(path.join(this.dir, n));
+          if (!st.isDirectory()) continue;
+          if (isRecent(st)) { recent.push(n); continue; }
+          // Rewriting a saved file in place leaves the folder's mtime old, and no watch sees an old folder.
+          for (const file of ['ui_messages.json', 'history_item.json']) {
+            try { if (isRecent(await fs.promises.stat(path.join(this.dir, n, file)))) { recent.push(n); break; } } catch { /* absent */ }
+          }
+        } catch { /* removed meanwhile */ }
       }
     };
     await Promise.all(Array.from({ length: 16 }, worker));
     let changed = false;
     // Only the full scan re-opens a failed watch; a dirty reload just reads the folder.
-    const retry = new Set([...recent, ...[...this.failedWatches.keys()].filter((key) => key)]);
+    // Watched folders with no task are rechecked so their watch closes once they age out.
+    const retry = new Set([...recent, ...[...this.failedWatches.keys(), ...this.watches.keys()].filter((key) => key && !this.tasks.has(key))]);
     for (const id of retry) changed = (await this.load(id, false, true)) || changed;
     changed = (await this.loadAncestors()) || changed;
     if (changed && !this.stopped) this.emit('changed');
