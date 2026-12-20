@@ -592,3 +592,54 @@ test('activate(): disableHub deletes owner marker, takeOverHub prompt without ow
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test('activate(): zooHub.status reports saved-task watch failures and omits the line when watches are healthy', async () => {
+  const { tmp: tempDir, globalStorage, ctx } = setup(false);
+  const tasksDir = path.join(globalStorage, 'rooveterinaryinc.roo-cline', 'tasks');
+  const taskDir = path.join(tasksDir, 'wf1');
+  fs.mkdirSync(taskDir, { recursive: true });
+  fs.writeFileSync(path.join(taskDir, 'ui_messages.json'), JSON.stringify([{ ts: Date.now() - 1000, type: 'say', say: 'text', text: 'Watch failure status task' }]));
+  fs.writeFileSync(path.join(taskDir, 'history_item.json'), JSON.stringify({ status: 'active', workspace: '/work/wf1' }));
+
+  const origWatch = fs.watch;
+  let failWatch = true;
+  fs.watch = function stubWatch(target) {
+    const targetPath = String(target);
+    if (failWatch && (targetPath === tasksDir || targetPath.startsWith(tasksDir + path.sep))) {
+      throw new Error(`ENOSPC: System limit for number of file watchers reached '${targetPath}'`);
+    }
+    return origWatch.apply(this, arguments);
+  };
+
+  const ext = require('../src/extension');
+  try {
+    await ext.activate(ctx());
+    await until(() => vscode.__state.commands.has('zooHub.status'), 2000, 'commands registered');
+    let statusMessage = '';
+    await until(async () => {
+      vscode.__state.messages.length = 0;
+      await vscode.commands.executeCommand('zooHub.status');
+      statusMessage = vscode.__state.messages.map(([, text]) => text).join('\n');
+      return /Saved task file watching failed for 2 folder\(s\)/.test(statusMessage);
+    }, 3000, 'zooHub.status shows watch failure line');
+    assert.match(
+      statusMessage,
+      /Saved task file watching failed for 2 folder\(s\) \(ENOSPC: System limit for number of file watchers reached\); saved-task updates may be up to 10 minutes late\. See log\./,
+    );
+    await ext.deactivate();
+
+    failWatch = false;
+    await ext.activate(ctx());
+    await until(async () => {
+      vscode.__state.messages.length = 0;
+      await vscode.commands.executeCommand('zooHub.status');
+      statusMessage = vscode.__state.messages.map(([, text]) => text).join('\n');
+      return /This machine: uplink/.test(statusMessage);
+    }, 3000, 'healthy uplink status');
+    assert.doesNotMatch(statusMessage, /Saved task file watching failed/);
+  } finally {
+    await ext.deactivate();
+    fs.watch = origWatch;
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});

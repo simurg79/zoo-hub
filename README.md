@@ -91,6 +91,8 @@ The hub runs only in a Windows window.
 - A saved task that still looks running shows *Unknown* after 10 minutes without file changes, or once its window
   closes, until its files change.
 - Roo Code's custom storage path setting is followed; a change takes effect after a window reload.
+- If watching saved task files fails, Zoo Hub logs an error and *Show connection status* says so; saved-task
+  updates may then be up to 10 minutes late.
 - Diagnostics: *Zoo Hub: Show connection status* (also lists windows that still need a reload after an update and,
   on the hub, the relay traffic Zoo Hub measured this month),
   *Zoo Hub: Show log*, `scripts\status.ps1`, `%LOCALAPPDATA%\ZooHub\logs`, and inside WSL

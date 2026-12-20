@@ -284,7 +284,11 @@ class MachineLink extends EventEmitter {
     this.closureTimers.add(timer);
   }
   heartbeatMs() { return (this.hubOptions && this.hubOptions.heartbeatMs) || DEFAULT_HEARTBEAT_MS; }
-  status() { return { role: this.role, windows: this.role === 'uplink' ? this.windows.size : null, hub: this.hub ? this.hub.status() : null }; }
+  status() {
+    const status = { role: this.role, windows: this.role === 'uplink' ? this.windows.size : null, hub: this.hub ? this.hub.status() : null };
+    if (this.disk) status.diskWatch = this.disk.watchStatus();
+    return status;
+  }
   start() { this.stopped = false; this.tryLead(); }
   later(fn, ms) { clearTimeout(this.retryTimer); this.retryTimer = setTimeout(fn, ms); }
 

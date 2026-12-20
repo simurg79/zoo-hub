@@ -227,6 +227,7 @@ async function activate(context) {
     if (r.link) {
       const s = r.link.status();
       lines.push(`This machine${role.wsl ? ` (WSL ${wslDistro || '?'})` : ''}: ${s.role}${s.hub ? `, hub connection ${s.hub.state}${s.hub.via ? ` via ${s.hub.via}` : ''}${s.hub.lastError ? ` (${s.hub.lastError})` : ''}` : ''}`);
+      if (s.diskWatch && s.diskWatch.failed) lines.push(`Saved task file watching failed for ${s.diskWatch.failed} folder(s) (${s.diskWatch.error}); saved-task updates may be up to 10 minutes late. See log.`);
     }
     if (r.hub) {
       const s = r.hub.status();
