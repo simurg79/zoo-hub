@@ -6,6 +6,8 @@ const crypto = require('crypto');
 const { EventEmitter } = require('events');
 const { SCHEMA, MAX_LINE, LOCAL_MAX_LINE, ndjson, fitWindow, addRoute, median, pushCapped } = require('./protocol');
 const { ATTENTION, reportSignature } = require('./state');
+const { tryDirect, createDirectTransport } = require('./transport/direct');
+const { createDevTunnelsTransport } = require('./transport/dev-tunnels');
 
 const INCOMPATIBLE_RETRY_MS = 5 * 60000;
 const FIRST_BACKOFF_MS = 1000;
@@ -30,15 +32,6 @@ function splitSync(windows) {
 const attentionIds = (w) => (w ? w.tasks.filter((t) => ATTENTION.has(t.state)).map((t) => `${t.taskId}:${t.state}`).sort().join() : '');
 const groupSignature = (w) => JSON.stringify([w.workspace, w.tasks.map(reportSignature)]);
 const folderKey = (ws) => (ws || '').toLowerCase();
-
-function tryDirect(port, timeoutMs) {
-  return new Promise((resolve) => {
-    const s = net.connect({ port, host: '127.0.0.1' });
-    const timer = setTimeout(() => { s.destroy(); resolve(null); }, timeoutMs);
-    s.once('connect', () => { clearTimeout(timer); resolve(s); });
-    s.once('error', () => { clearTimeout(timer); resolve(null); });
-  });
-}
 
 function withTimeout(promise, ms, what) {
   let timer;
@@ -65,6 +58,11 @@ class HubLink extends EventEmitter {
     this.state = 'idle'; this.via = null; this.lastError = null; this.connectedAt = null;
     this.write = null; this.stream = null; this.stopped = false; this.offsets = []; this.rtts = []; this.directBlockedUntil = 0;
     this.wake = null;
+    this.direct = createDirectTransport({ port: this.port });
+    const link = this;
+    this.relay = createDevTunnelsTransport({
+      get tokenSource() { return link.tokenSource; }, label: this.tunnelLabel, port: this.port, version: this.version, log: this.log,
+    });
   }
   pause(ms) {
     return new Promise((resolve) => {
@@ -114,12 +112,11 @@ class HubLink extends EventEmitter {
 
   async connect() {
     if (!this.relayOnly && Date.now() >= this.directBlockedUntil) {
-      const s = await tryDirect(this.port, 1500);
-      if (s) return { stream: s, via: 'direct', dispose: () => s.destroy() };
+      const s = await this.direct.connect();
+      if (s) return { stream: s, via: this.direct.id, dispose: () => s.destroy() };
     }
     if (!this.useTunnel) throw new Error('no hub on this machine (tunnel disabled)');
-    const tunnel = require('./tunnel');
-    return withTimeout(tunnel.connectClient({ tokenSource: this.tokenSource, label: this.tunnelLabel, port: this.port, version: this.version }), this.connectTimeoutMs, 'tunnel connection');
+    return withTimeout(this.relay.connect(), this.connectTimeoutMs, 'tunnel connection');
   }
 
   session({ stream, via }) {

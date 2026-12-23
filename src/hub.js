@@ -10,6 +10,7 @@ const { HubModel } = require('./model');
 const { planNotifications, machineName } = require('./notify');
 const { TrafficCounter } = require('./traffic');
 const { dataDir } = require('./log');
+const { createDevTunnelsTransport } = require('./transport/dev-tunnels');
 
 const INCOMPATIBLE_RETRY_MS = 5 * 60000;
 const MAX_SEEN = 2000;
@@ -52,6 +53,10 @@ class HubRole extends EventEmitter {
     this.pending = new Map(); this.sent = new Set(); this.rejected = new Map(); this.incompatible = null;
     this.answerDeliveryTimeoutMs = o.answerDeliveryTimeoutMs || ANSWER_DELIVERY_TIMEOUT_MS;
     this.answerRoutes = new Map(); this.myAnswers = new Map();
+    const role = this;
+    this.relay = createDevTunnelsTransport({
+      get tokenSource() { return role.tokenSource; }, label: this.tunnelLabel, port: this.port, version: this.version, log: this.log,
+    });
   }
 
   /**
@@ -142,7 +147,7 @@ class HubRole extends EventEmitter {
   }
 
   clearEndpoints() {
-    return require('./tunnel').clearEndpoints({ tokenSource: this.tokenSource, label: this.tunnelLabel, version: this.version, log: this.log })
+    return this.relay.clearStale()
       .then((count) => this.log.info(`hub: removed ${count} relay endpoint(s) before hosting`));
   }
 
@@ -216,10 +221,7 @@ class HubRole extends EventEmitter {
 
   /** Ask over the relay whether a hub answers; see tunnel.askHub for the result shapes. */
   askHub(hello) {
-    return require('./tunnel').askHub({
-      tokenSource: this.tokenSource, label: this.tunnelLabel, port: this.port, version: this.version, hello,
-      answerTimeoutMs: this.answerTimeoutMs, connectTimeoutMs: this.connectTimeoutMs,
-    });
+    return this.relay.probe(hello, { answerTimeoutMs: this.answerTimeoutMs, connectTimeoutMs: this.connectTimeoutMs });
   }
 
   startLoop(skipProbe) {
@@ -231,7 +233,6 @@ class HubRole extends EventEmitter {
    * Starting a loop ends any earlier one, so only one loop runs at a time.
    */
   async hostLoop(skipProbe = false) {
-    const tunnel = require('./tunnel');
     const generation = ++this.loopGeneration;
     let backoff = this.hostBackoffMs;
     const active = () => generation === this.loopGeneration && !this.stopped && this.role === 'host' && !this.standingDown;
@@ -255,12 +256,12 @@ class HubRole extends EventEmitter {
         }
         skipProbe = false;
         const ended = new Promise((resolve) => { this.endHosting = resolve; });
-        const handle = await tunnel.hostTunnel({
-          tokenSource: this.tokenSource, label: this.tunnelLabel, port: this.port, log: this.log, version: this.version,
-          onStatus: (s, previous, reason) => {
-            if (s !== 'disconnected' || generation !== this.loopGeneration || !this.endHosting) return;
+        const handle = await this.relay.host({
+          onEnded: (end) => {
+            if (generation !== this.loopGeneration || !this.endHosting) return;
             if (this.tunnel.state === 'hosting') this.setTunnel({ state: 'connecting', error: null });
-            displaced = reason === tunnel.TOO_MANY_CONNECTIONS;
+            displaced = end.displaced;
+            const reason = end.reason;
             this.endHosting(displaced ? 'another host connected to the hub tunnel' : `the relay host connection ended (reason ${reason})`);
           },
         });
